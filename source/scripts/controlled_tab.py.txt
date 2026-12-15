@@ -1,0 +1,138 @@
+"""Fixed browser operations. Never accept page code, URLs or selectors from clients."""
+
+import json
+import re
+import time
+
+from scripts.browser_workflow import EDITOR, FRESH, RESPONSE, SEND, TITLE, Stop, require
+
+# Compare and click in one JS task. Do not send values or responses back on errors.
+_PROBE = r"""(args) => {
+ const [url,title,editor,reply,send,fresh,expected,action] = args;
+ const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+ const matches = sel => [...document.querySelectorAll(sel)].filter(visible);
+ const editors=matches(editor), box=editors[0];
+ const headers=matches('h1 button[aria-pressed=true],header button[aria-label="Customer Success Assistant"],button[aria-pressed=true], [role=tab][aria-selected=true]');
+ const selected=headers.filter(h=>(h.getAttribute('aria-label')||h.innerText).trim()===title);
+ if(location.href!==url || selected.length!==1 || editors.length!==1) return null;
+ const nodes=matches(reply);
+ const ready=!document.querySelector('button[aria-label="Stop generating"],button[title="Stop generating"]')
+    && !nodes.some(n=>n.dataset.isStreaming==='true' || n.getAttribute('aria-busy')==='true')
+    && !box.disabled && !box.readOnly && box.getAttribute('aria-disabled')!=='true'
+    && (box.tagName==='TEXTAREA'||box.isContentEditable);
+ const state={ready, text:box.value??box.innerText,
+   turns:nodes.map(n=>[n.innerText,[...n.querySelectorAll('a[href]')].map(a=>a.href)])};
+ if(!action) return state;
+ const buttons=matches(action==='send'?send:fresh);
+ if(!ready || JSON.stringify(state)!==JSON.stringify(expected) || buttons.length!==1 ||
+    buttons[0].disabled || buttons[0].getAttribute('aria-disabled')==='true') return false;
+ buttons[0].click();
+ return true;
+}"""
+
+
+class ControlledTab:
+    def __init__(self, call, read_url, write_url):
+        self.call = call
+        self.urls = {"read": read_url, "write": write_url}
+        self.room = "read"
+
+    def tabs(self):
+        listing = self.call("browser_tabs", action="list").split("### Ran")[0]
+        return re.findall(r"(?m)^- (\d+): .*\]\((https?://[^\n]+)\)\s*$", listing)
+
+    def open(self):
+        for url in reversed(list(self.urls.values())):
+            hits = [idx for idx, target in self.tabs() if target == url]
+            require(
+                len(hits) <= 1,
+                "Duplicate assistant tabs. Resolve them before continuing.",
+            )
+            if not hits:
+                self.call("browser_tabs", action="new", url=url)
+
+    def select(self, room):
+        self.room = room
+        hits = [int(i) for i, u in self.tabs() if u == self.urls[room]]
+        require(
+            len(hits) == 1,
+            "Missing or duplicate tab. Complete sign-in and check the selected assistant.",
+        )
+        self.call("browser_tabs", action="select", index=hits[0])
+
+    def probe(self, expected=None, action=""):
+        args = [
+            self.urls[self.room],
+            "MyAgent" if self.room == "read" else TITLE,
+            EDITOR,
+            RESPONSE,
+            SEND,
+            FRESH,
+            expected,
+            action,
+        ]
+        result = self.call(
+            "browser_evaluate",
+            function="()=>(" + _PROBE + ")(" + json.dumps(args) + ")",
+            format="json",
+        )
+        parsed = json.JSONDecoder().raw_decode(
+            result.split("### Result", 1)[-1].strip()
+        )[0]
+        require(
+            parsed is not None and parsed is not False,
+            "Assistant, composer or page changed. No retry.",
+        )
+        return parsed
+
+    def prepare(self, room, text, fresh=False):
+        self.select(room)
+        state = self.probe()
+        require(
+            state["ready"] and not state["text"],
+            "Editor busy or draft present. No paste.",
+        )
+        if fresh:
+            self.probe(state, "fresh")
+            state = self.probe()
+            require(
+                state["ready"] and not state["turns"] and not state["text"],
+                "Fresh conversation required.",
+            )
+        self.call("browser_type", target=EDITOR, text=text, submit=False)
+        seen = self.probe()
+        require(
+            seen == {**state, "text": text}, "Exact composer readback failed. Stop."
+        )
+        return seen
+
+    def dispatch(self, expected):
+        self.probe(expected, "send")
+        return self.wait(expected["turns"])
+
+    def wait(self, history, timeout=90):
+        deadline = time.monotonic() + timeout
+        previous = None
+        since = 0
+        while time.monotonic() < deadline:
+            state = self.probe()
+            replies = state["turns"]
+            require(
+                replies[: len(history)] == history and len(replies) <= len(history) + 1,
+                "Ambiguous reply history. Reconcile.",
+            )
+            if (
+                state["ready"]
+                and not state["text"]
+                and len(replies) == len(history) + 1
+                and replies[-1][0].strip()
+            ):
+                if state != previous:
+                    since = time.monotonic()
+                    previous = state
+                elif time.monotonic() - since >= 1.5:
+                    return state
+            else:
+                previous = None
+            time.sleep(0.2)
+        raise Stop("No stable reply. Reconcile without repeating the submission.")

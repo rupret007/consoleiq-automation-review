@@ -1,0 +1,211 @@
+"""Fictional contract checks. The optional Chromium rehearsal never contacts work services."""
+
+import json
+import os
+import time
+from unittest.mock import Mock
+
+import pytest
+
+from scripts import guided_browser as guided
+from scripts.browser_profile import lock_profile
+from scripts.browser_workflow import Stop
+from scripts.controlled_tab import ControlledTab
+from scripts.plan_review import lookup_diff
+
+
+def test_profile_lock_covers_two_runs_and_releases(tmp_path):
+    with lock_profile(tmp_path), pytest.raises(RuntimeError, match="in use"):
+        lock_profile(tmp_path)
+    with lock_profile(tmp_path):
+        assert (tmp_path / ".csconsole-myagent/.browser.lock").exists()
+
+
+def test_work_disabled_and_no_arbitrary_tool(monkeypatch):
+    monkeypatch.delenv("CONSOLEIQ_BROWSER_MODE", raising=False)
+    host = guided.Host("cursor_agent_hub")
+    assert host.handle({"action": "modes"})["modes"] == ["rehearsal"]
+    assert not host.handle({"action": "start", "mode": "plan"})["ok"]
+    assert not host.handle({"action": "browser_evaluate"})["ok"]
+    assert host.active is None
+
+
+def test_account_child_approval_is_single_use(tmp_path, monkeypatch):
+    s = guided.Session("standalone_cockpit")
+    s.run = tmp_path
+    s.account = "Example"
+    s.mode = "rehearsal"
+    s.tab = Mock()
+    offer = s.offer("preview", "confirm", children=[{"action": "A"}, {"action": "B"}])
+    for account, children in [
+        ("Example", [1]),
+        ("Other", [1, 2]),
+        ("Example", [True, 2]),
+    ]:
+        offer = s.offer("preview", "confirm", children=offer["children"])
+        args = {"account": account, "approval": offer["approval"], "children": children}
+        with pytest.raises(Stop, match="every proposed child"):
+            s.advance(args)
+        with pytest.raises(Stop, match="consumed"):
+            s.advance({**args, "account": "Example", "children": [1, 2]})
+    s.tab.dispatch.assert_not_called()
+
+
+def test_exact_packet_rejects_multiple_blocks_incomplete_and_wrong_id():
+    data = {
+        "customer_evidence_packet": {
+            "account_context": {"account_name": "Example", "account_id": "mock"},
+            "reporting_period": {"start": "2026-12-01", "end": "2026-12-07"},
+            "coverage": {"truncated": False},
+        }
+    }
+    args = ("Example", "mock", "2026-12-01", "2026-12-07")
+    reply = "```json\n" + json.dumps(data) + "\n```"
+    assert guided.exact_packet(reply, *args) == data
+    for text in (
+        reply + reply,
+        reply.replace("mock", "wrong"),
+        reply.replace("false", "true"),
+        reply.replace("12-01", "12-02"),
+    ):
+        with pytest.raises(Stop):
+            guided.exact_packet(text, *args)
+
+
+def test_unstable_editor_restarts_quiet_window(monkeypatch):
+    from scripts import controlled_tab
+
+    tab = ControlledTab(None, "read", "write")
+    clock = [0.0]
+
+    def probe():
+        now = clock[0]
+        return {
+            "ready": not 0.75 < now < 1.1,
+            "text": "",
+            "turns": [["early" if now < 1.1 else "done", []]],
+        }
+
+    tab.probe = probe
+    monkeypatch.setattr(
+        controlled_tab,
+        "time",
+        Mock(
+            monotonic=lambda: clock[0],
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        ),
+    )
+    assert tab.wait([])["turns"][0][0] == "done"
+    assert clock[0] >= 2.6
+    with pytest.raises(Stop, match="Ambiguous"):
+        tab.wait([["unrelated", []]])
+
+
+def test_matching_counts_do_not_prove_a_match():
+    item = {
+        "action": "Review queue",
+        "due_date": "2026-12-12",
+        "notes": "Example",
+        "owner": "Example",
+    }
+    plan = {
+        "account": "Example",
+        "name": "Monitor",
+        "items": [item, {**item, "action": "Sign off"}],
+    }
+    rid = "aGteSIM00000000001"
+    url = "https://csconsole.example.com/lightning/r/C360_CS_Task__c/" + rid + "/view"
+    data = {
+        **plan,
+        "account_id": "fiction",
+        "complete": True,
+        "id": rid,
+        "url": url,
+        "items": [
+            {**row, "id": "aICeSIM0000000000" + str(i)}
+            for i, row in enumerate(plan["items"])
+        ],
+    }
+
+    def diff(**changes):
+        return lookup_diff(json.dumps({**data, **changes}), plan, "fiction", rid, True)
+
+    first, second = data["items"]
+    assert diff(items=[second, first]) == (rid, [])
+    assert diff(items=[first]) == (rid, [2])
+    for bad in (
+        {"items": [first, first]},
+        {"items": [first, {**second, "owner": "Other"}]},
+        {"items": [first, {**second, "due_date": "-"}]},
+        {"account_id": "other"},
+        {"complete": False},
+        {"url": url + ".invalid"},
+        {"id": rid[:-1] + "2"},
+    ):
+        with pytest.raises(Stop):
+            diff(**bad)
+
+
+def test_different_title_with_same_sr_or_defect_blocks_create():
+    plan = {"name": "Follow up", "description": "Review 700123456 and CSCxx12345"}
+    for title in ["Follow up", "Update 700123456", "Issue CSCXX12345"]:
+        with pytest.raises(Stop):
+            guided.guard_duplicates(plan, {"plans": [{"title": title}]})
+    guided.guard_duplicates(plan, {"plans": [{"title": "Other product milestone"}]})
+
+
+@pytest.mark.skipif(
+    os.getenv("CONSOLEIQ_TEST_GUIDED") != "1", reason="opt-in local MCP and Chromium"
+)
+def test_lost_receipt_uses_fresh_lookup_and_suggests_only_missing_child(monkeypatch):
+    from csconsole_myagent.simulator.csa_mock_server import CSAMockAssistant
+
+    original = CSAMockAssistant._add_item
+
+    def omit(self, plan, child):
+        return (
+            ""
+            if child["action"].startswith("Check peak")
+            else original(self, plan, child)
+        )
+
+    monkeypatch.setattr(CSAMockAssistant, "_add_item", omit)
+    s = guided.Session("standalone_cockpit")
+
+    def advance(turn):
+        return s.advance(
+            {
+                "account": turn["account"],
+                "approval": turn["approval"],
+                "children": list(range(1, len(turn["children"]) + 1)),
+            }
+        )
+
+    with s.stack:
+        turn = s.start({"mode": "rehearsal"})
+        for phase in ("connect", "evidence", "request"):
+            assert turn["phase"] == phase
+            turn = advance(turn)
+        assert turn["phase"] == "preview"
+        dispatch = s.tab.dispatch
+
+        def disconnect(expected):
+            dispatch(expected)
+            raise TimeoutError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(s.tab, "dispatch", disconnect)
+            with pytest.raises(TimeoutError):
+                advance(turn)
+        assert guided.kit.state_map(s.entries())[s.mid]["state"] == "sent_unconfirmed"
+        s.mode = "reconcile"
+        with monkeypatch.context() as patch:
+            patch.setattr(guided, "time", Mock(time=lambda: time.time() + 60))
+            s.load_plan(s.mid, s.tip())
+        result = advance(advance(s.lookup()))
+        assert (
+            result["phase"] == "partial"
+            and "Check peak" in result["detail"]
+            and "Obtain customer" not in result["detail"]
+        )
+        assert guided.kit.state_map(s.entries())[s.mid]["state"] == "linked"

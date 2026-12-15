@@ -16,6 +16,10 @@
       "command": "python3",
       "args": ["${workspaceFolder}/scripts/teammate_tools.py", "consoleiq-brief"]
     },
+    "consoleiq-browser": {
+      "command": "python3",
+      "args": ["${workspaceFolder}/scripts/automation_mcp.py"]
+    },
     "playwright-browser": {
       "command": "python3",
       "args": ["${workspaceFolder}/scripts/browser_profile.py"]

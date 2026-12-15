@@ -1,0 +1,187 @@
+{
+  "files": {
+    "source/.cursor/commands/consoleiq-guided.md.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0
+      },
+      "sha256": "fa564894458848d46e25698b08e56fbce1fe6ca082c257f1bb5dbd0b2c56fb14"
+    },
+    "source/.cursor/mcp.json.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0
+      },
+      "sha256": "ca96f861b13c28ea98c25d29ca70f72d8a1267c547e80036a74fbbf8a654430a"
+    },
+    "source/TEAM_PLAYBOOK.md.txt": {
+      "excerpt": true,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0
+      },
+      "sha256": "b7cb860c5f7ace66156dfa3d94f415baeef5c305a8783ee5de72b94fe2d3d09b"
+    },
+    "source/csconsole_myagent/local_app.py.txt": {
+      "excerpt": true,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0
+      },
+      "sha256": "47ddd9a3c00aa99977d540eb12f38ed437568e8fdbfae8cd4feca038b09536a7"
+    },
+    "source/docs/UNIFIED_BROWSER_GOAL.md.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "private_context": 1,
+        "record": 0
+      },
+      "sha256": "8f47f22e14bd53a20743b18a4d1a98fd42411d4b9643621ddae970296d26264d"
+    },
+    "source/scripts/automation_mcp.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0
+      },
+      "sha256": "a37819fb0d6ef24d8b0d2998cee8269098bf0bca681e4aa9897e4cb40697ad3a"
+    },
+    "source/scripts/browser_profile.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0
+      },
+      "sha256": "92896cbbf35e2b3e04e0dddd9ebd04e890221833955c44c10f723c12f89b232e"
+    },
+    "source/scripts/browser_transport.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0
+      },
+      "sha256": "da7c68e95b003e0e668d910bd147d47174e2a4e6f591e97ec31ec7c1caaeae69"
+    },
+    "source/scripts/browser_workflow.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0
+      },
+      "sha256": "3705cebf81aa1e3687abd6626a2d9efc1ca734e6230aacfbafe1af29cc3285ba"
+    },
+    "source/scripts/controlled_tab.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0
+      },
+      "sha256": "d6356045f290ab6a359027461a73e1f0f66f0c2433f36506a078cb668fb2ed94"
+    },
+    "source/scripts/guided_browser.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 1,
+        "assistant": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 2,
+        "record": 0
+      },
+      "sha256": "43546218513140275817220715ce629160fcbc3332c2c880c5d3ee2d56073eaf"
+    },
+    "source/scripts/plan_review.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 1,
+        "record": 0
+      },
+      "sha256": "c0ad388c6bd509e4ca0e052596c7dc298c19b49d9929a6e37dd1a472ccd0d282"
+    },
+    "source/scripts/run_controller.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0
+      },
+      "sha256": "ab12b95e2afef72042659ec04e231b2524544fd18e9817c283853c3d7aea011c"
+    },
+    "source/tests/test_browser_workflow.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 1,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 1
+      },
+      "sha256": "e037892b97a3052fc84528f274bbff09eed1ec694eb8767b585b91958eb7ee52"
+    },
+    "source/tests/test_guided_browser.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 1
+      },
+      "sha256": "1cee64e517ac187df5d509729ba0e45fd0f64da814d19ecf12748d967c7f4de9"
+    }
+  },
+  "source": "0064a54130dac43eb3f8ecf40d6ab0df3f716b51",
+  "status": "Sanitized static review only. Source revision identifies the implementation. No private Git history included."
+}

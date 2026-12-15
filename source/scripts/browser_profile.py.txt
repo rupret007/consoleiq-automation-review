@@ -70,6 +70,23 @@ def launch_command(home, *, rehearsal=False, port=None):
     return ["npx", *args]
 
 
+def lock_profile(home):
+    """Kernel lock spans all runs. Legacy Cursor inherits the fd across exec."""
+    import fcntl
+
+    base = private_directory(home / ".csconsole-myagent")
+    fd = os.open(base / ".browser.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    stream = os.fdopen(fd, "r+")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        stream.close()
+        raise RuntimeError(
+            "Dedicated browser in use. Release the other controller first."
+        ) from None
+    return stream
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -78,10 +95,16 @@ def main():
         help="Only the port published by the dedicated profile",
     )
     args = parser.parse_args()
+    if os.environ.get("CONSOLEIQ_BROWSER_MODE") in ("read", "sandbox"):
+        sys.exit(
+            "Dedicated browser reserved for consoleiq-browser. Disable the legacy server."
+        )
     cmd = launch_command(Path.home(), port=args.remote_debugging_port)
     executable = shutil.which(cmd[0])
     if not executable:
         sys.exit("Install Node and npx before enabling playwright-browser.")
+    owner = lock_profile(Path.home())
+    os.set_inheritable(owner.fileno(), True)
     os.execv(executable, [executable, *cmd[1:]])
 
 

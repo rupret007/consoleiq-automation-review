@@ -1,5 +1,0 @@
-{
-  "name": "consoleiq-browser",
-  "private": true,
-  "dependencies": { "@playwright/mcp": "0.0.87" }
-}

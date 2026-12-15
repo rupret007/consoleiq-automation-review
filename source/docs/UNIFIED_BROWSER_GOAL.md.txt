@@ -1,0 +1,16 @@
+# One goal for the unified browser engine
+
+Private implementation assignment. Treat the earlier clipboard pilot as operator-assisted evidence only.
+
+## Outcome
+
+A CSS using Cursor or the local Runs panel can invoke the same Python workflow for browser evidence, a governed staged plan, human decisions and fresh lookup. On a lost response the next action is reconciliation. A person must be able to see the target and exact text before any transmission. A reviewer must distinguish simulated results, a browser response, a linked parent and a fully compared record.
+
+## Implementation order and acceptance
+
+1. Inspect the current kit, per-run lease, preview gates, ledger, mock and launcher. Retain the established CRM vocabulary. Reuse fixed, pinned Playwright MCP over stdio. Restrict profile access to one owner across different runs. Claim profile before run and close children before release. Bound startup and browser requests. Never export credentials, cookies or raw browser errors.
+2. Share a state machine across an explicit Cursor tool and CSRF-protected loopback cockpit. Accept fixed operations only. Keep arbitrary navigation, script execution and generic messaging out of the interface. Default to disposable fictional rehearsal. Require separate local enablement for work preflight. Keep unattended and production writes disabled.
+3. Verify the tab by URL and selected assistant. Stop for login, wrong rooms, existing drafts and duplicate destinations. Bind one-use approvals to session, run, account, exact composer, previous reply, ledger tip and turn. Check the DOM immediately before dispatch. Persist uncertainty before a possible write. Allow no timer, assistant output, automatic takeover or prior approval to authorize another turn.
+4. Check a single completed evidence packet against account and dates. Human judgment owns milestones, exclusions, barriers and pulse. Use staged, validated messages. Show a queue, compare visible preview fields and require separate review of each child. Treat omitted fields as unknown. Keep manual fallback for unsupported records and card shapes.
+5. Require a separately approved fresh lookup. Compare the unique parent, destination and every child by content. A count, ID or local digest alone is insufficient. Prepare only missing child suggestions. Block on edits, ambiguous matches, timeouts, partial tables and empty results. No automatic resend, restage, cancellation, resolution or permanent pulse.
+6. Exercise both front ends, real local Chromium and the pinned MCP against loopback. Cover stale approval, wrong owner, delay, interrupted submission and partial recovery. Run relevant privacy, lint, packaging and smoke checks. Document prerequisites, work-only validation, rollback and remaining gaps. Never exercise live Cisco services in this goal. Verify private remote and branch before pushing. No loop.

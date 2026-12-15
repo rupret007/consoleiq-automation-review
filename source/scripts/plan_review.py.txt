@@ -1,0 +1,162 @@
+"""Pure comparison of a staged plan, a grouped CSA card and a complete targeted lookup."""
+
+import json
+import re
+
+from scripts import real_run_kit as kit
+from scripts.browser_workflow import require
+
+LABELS = {
+    "name": "Action Plan Name",
+    "product": "Product",
+    "status": "Status",
+    "template": "Pre-defined Template",
+    "target_date": "Target Date",
+    "description": "Description",
+    "action_type": "Action Type",
+    "action_sub_type": "Action Sub Type",
+    "priority": "Priority",
+    "reason": "Reason",
+}
+FIELDS = ("action", "owner", "due_date", "notes")
+
+
+def expected_plan(msg):
+    text = msg["text"]
+    require(
+        msg["kind"] == "plan"
+        and text.startswith(
+            f'Create an Action Plan for BU "{msg["account"]}" with these exact fields:\n'
+        ),
+        "Plan account header differs.",
+    )
+    pairs = re.findall(r"^- ([^:\n]+): (.*)$", text, re.MULTILINE)
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), "Repeated plan field.")
+    plan = {k: fields.get(v, "") for k, v in LABELS.items()}
+    items = []
+    while item := kit.plan_item_fields(text, len(items) + 1):
+        items.append(item)
+    require(
+        plan["name"]
+        and len(plan["name"]) <= 80
+        and len(plan["description"]) <= 255
+        and len(items) <= 5
+        and all(len(row["action"]) <= 80 for row in items),
+        "Invalid plan limits.",
+    )
+    require(
+        len({row["action"] for row in items}) == len(items),
+        "Duplicate action names require manual review.",
+    )
+    return {"account": msg["account"], **plan, "items": items}
+
+
+def grouped_card(text, plan):
+    """Accept only a known, complete card. Hidden dates remain unverified."""
+    lines = [s.strip() for s in text.splitlines() if s.strip()]
+    n = len(plan["items"])
+    require(
+        n
+        and lines
+        and lines[0] == "Action Plan Preview"
+        and lines[-1]
+        == f"Please confirm creation of this Action Plan and its {n} Action Items for {plan['account']}.",
+        "Unrecognized confirmation. Review directly in Circuit.",
+    )
+    labels = {v: k for k, v in LABELS.items()}
+    labels.update(
+        {
+            "Plan Name": "name",
+            "Account": "account",
+            "Sub Type": "action_sub_type",
+            "Template": "template",
+        }
+    )
+    seen = set()
+    for i, line in enumerate(lines[1:], 1):
+        if line == f"Proposed Action Items ({n}):":
+            break
+        label, _, value = line.partition(": ")
+        key = labels.get(label)
+        require(
+            key and key not in seen and value == plan[key],
+            "Plan preview differs. Do not confirm.",
+        )
+        seen.add(key)
+    require(
+        {"name", "account", "product", "status", "action_type"} <= seen
+        and lines[i + 1 : i + 2] == ["#\tAction Item Name\tOwner\tDue Date\tNotes"]
+        and len(lines) == i + n + 3,
+        "Incomplete preview or wrong child count.",
+    )
+    rows = []
+    for index, line in enumerate(lines[i + 2 : -1], 1):
+        fields = line.split("\t")
+        require(
+            len(fields) in (4, 5) and fields[0] == str(index), "Unexpected item row."
+        )
+        rows.append(dict(zip(FIELDS, (fields + [""])[1:5], strict=True)))
+    return {"account": plan["account"], "plan_name": plan["name"], "items": rows}
+
+
+def lookup_request(prompt):
+    return (
+        prompt
+        + " Return one JSON object only. Include complete (true only for one unique, fully retrieved match), id, url, account_id, account, "
+        + ", ".join(LABELS)
+        + ", and items (array of id, action, owner, due_date, notes). Use exact stored values and empty strings for blank notes. Never infer missing fields."
+    )
+
+
+def unique_keys(pairs):
+    require(len(dict(pairs)) == len(pairs), "Ambiguous response fields.")
+    return dict(pairs)
+
+
+def lookup_diff(text, plan, account_id, known="", simulated=False):
+    from csconsole_myagent.simulator.csa_mock_server import RECORD_SHAPES, RECORD_URL
+
+    text = text.strip()
+    if text.startswith("```json\n") and text.endswith("\n```"):
+        text = text[8:-4]
+    data = json.loads(text, object_pairs_hook=unique_keys)
+    require(
+        isinstance(data, dict)
+        and set(data) == set(plan) | {"id", "url", "account_id", "complete"}
+        and data["complete"] is True
+        and data["account_id"] == account_id
+        and all(data[k] == v for k, v in plan.items() if k != "items"),
+        "Incomplete or conflicting plan. Never resend.",
+    )
+    rid = data["id"]
+    url = (
+        RECORD_URL.format(obj=RECORD_SHAPES["plan"][1], rid=rid)
+        if simulated
+        else f"https://internal.example.invalid/records/{rid}"
+    )
+    require(
+        re.fullmatch(r"aGte[A-Za-z0-9]{14}", rid)
+        and (not known or rid == known)
+        and data["url"] == url
+        and ("SIM" in rid) == simulated,
+        "Conflicting record ID or link.",
+    )
+    pending = {item["action"]: i for i, item in enumerate(plan["items"], 1)}
+    ids = {rid}
+    require(isinstance(data["items"], list), "Incomplete child list.")
+    for row in data["items"]:
+        require(
+            isinstance(row, dict)
+            and set(row) == {"id", *FIELDS}
+            and row["id"] not in ids
+            and re.fullmatch(r"[a-zA-Z0-9]{18}", row["id"]),
+            "Missing or duplicate item ID.",
+        )
+        ids.add(row["id"])
+        num = pending.pop(row["action"], None)
+        require(
+            num and all(row[k] == plan["items"][num - 1][k] for k in FIELDS),
+            "Unrecognized or changed child. Review manually.",
+        )
+    return rid, list(pending.values())
