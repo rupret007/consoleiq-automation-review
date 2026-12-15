@@ -931,9 +931,9 @@ class RecordFlow:
             )
             s.move("pasted", "--readback", s.private_file(s.expected["text"]))
             s.bound_tip = s.tip()
-            return offer
+            return {**offer, "comparison": d}
         if phase == "record_request":
-            return s.offer("record_preview", "confirm", detail=reply)
+            return {**s.offer("record_preview", "confirm", detail=reply), "comparison": d}
         if phase == "record_preview":
             s.move(
                 "confirmed_unlinked",
@@ -950,6 +950,7 @@ class RecordFlow:
                 "Compare the saved values before checking the ledger.",
                 detail=reply,
             ),
+            "comparison": d,
             "next_pulse": self.kind in ("plan_update", "barrier")
             and s.mode != "reconcile",
         }

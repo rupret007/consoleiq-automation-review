@@ -119,6 +119,8 @@ def test_record_ui(tmp_path, monkeypatch, operation):
                 if step == "record_stage":
                     assert page.locator(".record-compare .changed").count() > 0
                 if step == "record_preview":
+                    expect(page.locator("#guide-turn [aria-current=step]")).to_have_text("Confirm")
+                    assert page.locator(".record-compare .changed").count() > 0
                     assert "Confirmation Required" in page.inner_text("#guide-turn")
                     session = srv._browser_host.active
                     assert session.entries()[-1]["to"] == "sent_unconfirmed"
@@ -136,6 +138,7 @@ def test_record_ui(tmp_path, monkeypatch, operation):
                     page.check("#assist-again")
                     page.check("#assist-ack")
                 if step == "record_verify":
+                    expect(page.locator(".record-compare th").nth(2)).to_have_text("Saved")
                     if operation == "resolve":
                         assert len(list(session.run.glob("observation-*.json"))) == 1
                         assert (

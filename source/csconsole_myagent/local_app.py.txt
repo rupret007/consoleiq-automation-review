@@ -11322,7 +11322,7 @@ function inspectRecord(box,r) {
     const head=table.createTHead().insertRow();
     for(const name of ["Field","Expected","Observed","Comparison"]) head.append(el("th","",name));
     const body=table.createTBody();
-    for(const item of r.rows) {
+    for(const item of [...r.rows].sort((a,b)=>Number(a.status==="match")-Number(b.status==="match"))) {
       const row=body.insertRow();
       if(item.status!=="match") row.className="changed";
       for(const value of [item.field.replaceAll("_"," "),item.expected??"—",item.observed??"—",item.status]) row.append(el("td","",String(value)));
@@ -11358,14 +11358,14 @@ function inspectRecord(box,r) {
   form.append(ack);section.append(form);
   return ()=>form.reportValidity()?{finding:choice.value,inspected:acknowledge.checked,read_again:recheck.checked}:null;
 }
-function compareRecord(box,raw) {
+function compareRecord(box,raw,verified=false) {
   const d=JSON.parse(raw);
   const labels={item_update:"Update Action Item",barrier:"Create adoption barrier",resolve:"Resolve adoption barrier",plan_update:"Update Action Plan",pulse:"Submit permanent Customer Pulse"};
   const section=el("section","record-compare");
   section.append(el("h4","",labels[d.kind]),el("p","",[d.account,d.target.parent_id,d.target.record_id,d.target.period].filter(Boolean).join(" · ")));
   const table=el("table","");
   const header=table.createTHead().insertRow();
-  for(const title of ["Field","Current","Proposed"]) header.append(el("th","",title));
+  for(const title of ["Field",verified?"Before":"Current",verified?"Saved":"Proposed"]) header.append(el("th","",title));
   const body=table.createTBody();
   for(const [key,value] of Object.entries(d.after)) {
     const row=body.insertRow();
@@ -11532,18 +11532,52 @@ async function guideStep(args) {
     }
     const badge = r.mode === "rehearsal" ? "Fictional rehearsal" : "Work sandbox";
     runsNote("guide-status", badge+" · "+r.run+" · "+r.account+" · "+r.phase);
-    if (r.id) box.append(el("p","muted",r.id));
+    const steps={
+      record_draft:[0,"Choose the record and review the evidence"],
+      record_stage:[0,"Compare the changes before staging locally"],
+      record_staged:[1,"Prepare a read-only check of the current record"],
+      record_preflight:[1,"Check for changes since your review"],
+      record_request:[2,"Send the request for an assistant preview"],
+      record_preview:[3,"Confirm only if the preview matches"],
+      record_lookup:[4,"Read the saved record in a fresh conversation"],
+      record_verify:[4,"Review the saved values before marking checked"],
+      record_assist:[4,"Pause and inspect the record in CSConsole"]
+    };
+    const step=steps[r.phase];
+    if (step) {
+      const header=el("section","guide-progress");
+      if(r.phase!=="record_assist"){
+        const list=el("ol","");
+        ["Review","Check current","Request","Confirm","Verify"].forEach((title,i)=>{
+          const item=el("li","",title);
+          if(i===step[0]) item.setAttribute("aria-current","step");
+          list.append(item);
+        });
+        header.append(list);
+      }
+      const heading=el("h3","",step[1]);
+      heading.tabIndex=-1;
+      header.append(heading);
+      box.append(header);
+    }
+    if (r.id && !step) box.append(el("p","muted",r.id));
     if (r.queue?.length) {
       const queue = el("details","");
       queue.appendChild(el("summary","", "Run queue ("+r.queue.length+")"));
       for (const row of r.queue) queue.appendChild(el("p","muted",row.id+" · "+row.state));
       box.appendChild(queue);
     }
+    if (r.comparison) compareRecord(box,JSON.stringify(r.comparison,null,2),r.phase==="record_verify");
     if (r.phase==="record_stage") compareRecord(box,r.detail);
-    else if (r.detail) box.append(el("p","section-kicker",r.terminal || ["staged","stage_plan","baseline"].includes(r.phase) ? "Review notes" : "Assistant response · review as data"),el("pre","",r.detail));
+    else if (r.comparison && r.phase!=="record_preview") {
+      const source=el("details","");
+      source.append(el("summary","","View full assistant reply"),el("pre","",r.detail));
+      box.append(source);
+    }
+    else if (r.detail) box.append(el("p","section-kicker",r.terminal || ["staged","stage_plan","baseline"].includes(r.phase) ? "Review notes" : "Assistant response · review as data"),el("pre",r.phase==="record_preview"?"guide-preview":"",r.detail));
     const label = {record_assist:"Record finding locally",record_draft:"Review local change",record_stage:"Stage locally",record_staged:"Prepare fresh lookup",record_preflight:"Send read-only preflight",record_request:"Send change request",record_preview:"Confirm this change",record_lookup:"Send verification lookup",record_verify:"Accept lookup and check ledger",baseline:"Send read-only baseline request",draft:"Preview local command",stage_plan:"Stage locally only",staged:"Paste into assistant without sending",reauth:"Recheck signed-in tabs",evidence:"Send evidence request",request:"Send plan request",preview:"Confirm selected group",lookup:"Send read-only lookup",verify:"Accept lookup and update ledger",connect:"Continue to draft"};
     if (["request","baseline","lookup","evidence","preview","stage_plan","record_stage","record_request","record_preflight","record_lookup","record_preview"].includes(r.phase)) box.append(el("p","section-kicker","Exact outgoing text"));
-    box.append(el("pre","",r.text));
+    if(r.phase!=="record_assist" && r.phase!=="record_verify") box.append(el("pre","",r.text));
     box.closest("details").scrollIntoView({block:"nearest"});
     if (r.terminal) {
       if (r.mode!=="rehearsal") box.append(el("p","muted","Refresh the run list to review the updated ledger."));
@@ -11607,6 +11641,11 @@ async function guideStep(args) {
     }
     actions.append(approve,stop);
     box.append(line,actions);
+    if(step) {
+      const heading=box.querySelector(".guide-progress h3");
+      heading.focus({preventScroll:true});
+      heading.scrollIntoView({block:"center"});
+    }
   } catch {
     if (epoch !== GUIDE.epoch) return;
     guideEnd();
@@ -11652,6 +11691,11 @@ function wireGuide() {
     } catch {runsNote("guide-status","Browser worker unavailable. The manual handoff remains available.");}
   };
 }
+
+
+
+
+
 
 
 

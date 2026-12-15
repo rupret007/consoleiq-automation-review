@@ -2,7 +2,7 @@
 
 [Read the MyAgent assignment](REVIEW.md) · [Plain text](https://raw.githubusercontent.com/rupret007/consoleiq-automation-review/main/REVIEW.md) · [File hashes](manifest.json.txt)
 
-This public snapshot covers private implementation revision 0153beff796b56fbb37a5dce437682a30f51c7ab. Public commits belong only to this review repository. Private history stays separate. Use this material for a documentation review only. Do not execute the excerpts, import these files as the product, or post private responses here.
+This public snapshot covers private implementation revision 21b7cdb106674bed738a99dcf99eda16f3869999. Public commits belong only to this review repository. Private history stays separate. Use this material for a documentation review only. Do not execute the excerpts, import these files as the product, or post private responses here.
 
 Start with record_assist, cockpit_records and the guided session. Follow the operator review through a fresh lookup, including recovery after an interrupted confirmation. The card comparator checks proposed and prior values. The fixture implements a fictional assistant, so its behavior cannot establish service support. The tests exercise the standalone cockpit without a work login. Unknown real response shapes still need authorized confirmation.
 

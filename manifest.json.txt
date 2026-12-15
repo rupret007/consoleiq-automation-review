@@ -54,7 +54,7 @@
         "record": 0,
         "sandbox": 0
       },
-      "sha256": "51b7b2a71a1e6fd6fbb355cb38b4b9b2d11806ffe8a0bcc1ff0052a659b15167"
+      "sha256": "82dcd1ddbedc35dd264ccbc162fea78a97e2e438db66e584b0071e7a6bfdc427"
     },
     "source/docs/RECORD_CARD_GOAL.md.txt": {
       "excerpt": false,
@@ -166,7 +166,7 @@
         "record": 0,
         "sandbox": 0
       },
-      "sha256": "6cbe1ff6d1ba3b2e1d02d45bbe030650ea7544da973986c515514dd328ffac84"
+      "sha256": "11eb91a93034aa3a43302e854e5c07a0b8290cd6badf40c81eab11bda545b729"
     },
     "source/scripts/controlled_tab.py.txt": {
       "excerpt": false,
@@ -306,7 +306,7 @@
         "record": 0,
         "sandbox": 0
       },
-      "sha256": "7be94ce33166f395aaa0c991fc519f1251629f8815763eaa8a22b0de34d9fce7"
+      "sha256": "f190cdbd644e11b2d9c073d20f4f202fc2a9b078e29a662f4d5d8a85b993c60a"
     },
     "source/tests/test_guided_browser.py.txt": {
       "excerpt": false,
@@ -351,6 +351,6 @@
       "sha256": "9cca0d1c7e1c22698e6082b12d0d5f9e095d989b474997c1e1c010ac0df73d24"
     }
   },
-  "source": "0153beff796b56fbb37a5dce437682a30f51c7ab",
+  "source": "21b7cdb106674bed738a99dcf99eda16f3869999",
   "status": "Sanitized static review. Text only. No private history or executable distribution."
 }
