@@ -1,0 +1,397 @@
+"""Two-tab Playwright MCP rehearsal against the local CSA. Never targets Cisco."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from datetime import date
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from csconsole_myagent.prompt_examples import CIRCUIT_ASSISTANT_AGENT_ID
+from csconsole_myagent.simulator.csa_mock_server import CSAMockServer
+from scripts import (
+    browser_transport,
+    generate_fictional_accounts,
+    sim_drive,
+)
+from scripts import real_run_kit as kit
+
+TITLE = "Customer Success Assistant"
+EDITOR = (
+    'textarea[aria-label="Message editor"], div[contenteditable="true"][role="textbox"]'
+)
+RESPONSE = 'div[role="region"][aria-label="Assistant response"]'
+SEND = 'button[aria-label="Send message"], button[title="Send"]'
+FRESH = 'button[aria-label="New chat"], button[title="New chat"]'
+
+
+class Stop(RuntimeError):
+    """No automatic retry is safe after an unexpected browser response."""
+
+
+def require(ok, reason):
+    if not ok:
+        raise Stop(reason)
+
+
+def command(run, *args):
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        code = kit.main(["--simulate", "--run-dir", str(run), *map(str, args)])
+    require(code == 0, f"Run kit refused {args[0]}. Stop and reconcile.")
+    return output.getvalue().strip()
+
+
+def approve(account, step, response):
+    require(response == account, f"{step} approval did not match the account")
+
+
+def unique_plan_id(response, name):
+    ids = re.findall(r"(?m)^Record ID: ([A-Za-z0-9]+)$", response)
+    require(
+        len(ids) == 1
+        and len(ids[0]) == 18
+        and f"Action Plan {name} (" in response
+        and f"/{ids[0]}/view" in response,
+        "Missing or ambiguous plan link. Never resend.",
+    )
+    return ids[0]
+
+
+class Browser:
+    def __init__(self, call, mock, account, run, interactive):
+        self.call, self.account, self.run = call, account, run
+        self.interactive = interactive
+        self.read = mock.url + "/myagent/chat"
+        self.write = mock.url + "/app/home?agent=" + CIRCUIT_ASSISTANT_AGENT_ID
+        self.pending = None
+        self.turns = 0
+
+    def evaluate(self, expression):
+        text = self.call(
+            "browser_evaluate", function="()=>(" + expression + ")", format="json"
+        )
+        return json.JSONDecoder().raw_decode(text.split("### Result", 1)[-1].strip())[0]
+
+    def room(self, read=False):
+        expected = [self.read, "MyAgent"] if read else [self.write, TITLE]
+        observed = self.evaluate(
+            '[location.href,document.querySelector("h1 button[aria-pressed=true]")?.innerText]'
+        )
+        require(observed == expected, "Unexpected tab or assistant")
+
+    def editor_text(self):
+        return self.evaluate(f"""(() => {{
+            const editors=document.querySelectorAll({json.dumps(EDITOR)});
+            if (editors.length!==1) return null;
+            return editors[0].value ?? editors[0].innerText;
+        }})()""")
+
+    def responses(self):
+        return self.evaluate(
+            f"Array.from(document.querySelectorAll({json.dumps(RESPONSE)}),e=>e.innerText)"
+        )
+
+    def fill(self, text, read=False):
+        self.room(read)
+        require(
+            self.editor_text() == "",
+            "Composer already contains a draft",
+        )
+        self.call("browser_type", target=EDITOR, text=text, submit=False)
+        self.room(read)
+        actual = self.editor_text()
+        if kit.sha256_text(actual) != kit.sha256_text(text):
+            self.call("browser_type", target=EDITOR, text="", submit=False)
+            raise Stop("Exact composer hash mismatch")
+        self.pending = actual
+        return actual
+
+    def send_once(self, text, step, read=False):
+        if self.pending is None:
+            self.fill(text, read)
+        require(self.pending == text, "Message changed after review")
+        self.room(read)
+        prior = self.responses()
+        if self.interactive:
+            if prior:
+                print("Previous response:", prior[-1])
+            print(f"OFFLINE - {step}\n{text}")
+            approve(
+                self.account, step, input(f"Type {self.account} to approve this turn: ")
+            )
+        else:
+            approve(
+                self.account, step, self.account
+            )  # Fixed fixture only, no live mode.
+        self.room(read)
+        require(
+            self.editor_text() == text,
+            "Composer changed during review",
+        )
+        require(self.responses() == prior, "Assistant reply changed during review")
+        self.pending = None
+        self.call("browser_click", target=SEND)
+        self.turns += 1
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            self.room(read)
+            replies = self.responses()
+            if (
+                len(replies) == len(prior) + 1
+                and replies[:-1] == prior
+                and self.evaluate(
+                    f"""!document.querySelector('button[aria-label="Stop generating"],button[title="Stop generating"]')
+                    && document.querySelectorAll({json.dumps(RESPONSE)})[{len(prior)}]?.dataset.isStreaming !== 'true'
+                    && document.querySelector({json.dumps(EDITOR)})?.matches(':enabled,[contenteditable=true]') === true
+                    && document.querySelector({json.dumps(SEND)})?.disabled === false"""
+                )
+            ):
+                answer = replies[-1]
+                require(
+                    answer and answer.strip() and not answer.startswith("Unconfirmed"),
+                    "Unclear reply. Never resend.",
+                )
+                return answer
+            time.sleep(0.1)
+        raise Stop("No completed reply. Reconcile, never resend.")
+
+    def evidence(self, start, end):
+        self.call("browser_navigate", url=self.write)
+        self.call("browser_tabs", action="new", url=self.read)
+        request = (
+            f"Read-only evidence request. Do not create, update, or send anything in CSConsole, Salesforce, email, or Webex.\n"
+            f"Account: {self.account}\nWindow: {start} through {end}, America/Chicago, inclusive.\n"
+            "Paginate all Webex spaces, Outlook threads, meetings, and TAC cases. Report coverage and truncation. "
+            "Start with a plain sentence naming the account and dates, then one fenced JSON Contract v4.2 customer_evidence_packet."
+        )
+        require(
+            not kit.myagent_write_instruction(request), "MyAgent accepts reads only"
+        )
+        query = self.run / "request.txt"
+        query.write_bytes(request.encode())
+        reply = self.send_once(request, "MyAgent read", True)
+        raw = self.run / "reply.txt"
+        raw.write_bytes(reply.encode())
+        command(self.run, "myagent-log", "--request", query, "--reply", raw)
+        packet = kit.load_packet(raw)
+        evidence = self.run / "evidence.json"
+        kit.write_json_new(evidence, {"customer_evidence_packet": packet})
+        self.call("browser_tabs", action="select", index=0)
+        self.room()
+        return evidence
+
+    def paste(self, msg):
+        require(msg["account"] == self.account, "Wrong account")
+        fields = msg["gated"]
+        require(len(fields.get("description", "")) <= 255, "Review description length")
+        self.message = msg
+        return self.fill(msg["text"])
+
+    def chat(self, text):
+        step = "Initial request"
+        if text == "yes":
+            text = "Yes, create the Action Plan for " + self.account
+            step = "Plan preview"
+        elif text == "confirm":
+            step = (
+                "Child action" if self.message["kind"] == "plan" else "Record preview"
+            )
+        else:
+            require(text == self.message["text"], "Ungoverned turn")
+        return self.send_once(text, step)
+
+    def recover_plan(self, msg):
+        self.room()
+        self.call("browser_click", target=FRESH)
+        require(not self.responses(), "Not a fresh thread")
+        lookup = command(self.run, "lookup-prompt", msg["id"])
+        response = self.send_once(lookup, "Missing link lookup")
+        rid = unique_plan_id(response, msg["gated"]["plan_name"])
+        command(self.run, "ledger", "move", msg["id"], "linked", "--record-id", rid)
+        require(
+            not msg["gated"].get("items"),
+            "Plan linked. Check all children and add only missing items before continuing.",
+        )
+        command(self.run, "ledger", "move", msg["id"], "checked")
+
+    def verify(self, msg, rid):
+        require(re.fullmatch(r"[A-Za-z0-9]{18}", rid), "Invalid record ID")
+        self.room()
+        self.call("browser_click", target=FRESH)
+        require(
+            not self.responses(),
+            "Not a fresh thread",
+        )
+        kind = msg["kind"]
+        if kind == "plan":
+            lookup = command(self.run, "lookup-prompt", msg["id"])
+        else:
+            label = {"barrier": "Adoption Barriers", "pulse": "Customer Pulses"}[kind]
+            lookup = f'Read-only lookup for BU "{self.account}". Show {label} and record IDs.'
+        response = self.send_once(lookup, "Fresh read-only lookup")
+        fields = msg["gated"]
+        if kind == "plan":
+            require(
+                re.findall(r"(?m)^Record ID: (\w+)$", response) == [rid],
+                "Missing or ambiguous plan ID",
+            )
+            require(
+                fields["plan_name"] in response and f"/{rid}/view" in response,
+                "Plan link differs",
+            )
+            for item in fields["items"]:
+                require(item["action"] in response, "Child absent from lookup")
+        else:
+            rows = [
+                line.split("\t")
+                for line in response.splitlines()
+                if line.endswith("\t" + rid)
+            ]
+            require(len(rows) == 1, "Missing or ambiguous lookup")
+            if kind == "barrier":
+                require(
+                    rows[0][1:5]
+                    == [
+                        fields["root_cause"],
+                        "Open",
+                        fields["severity"],
+                        fields["product"],
+                    ],
+                    "Barrier differs",
+                )
+            else:
+                require(
+                    rows[0][2:5]
+                    == [fields["color"], fields["product"], fields["comment"]],
+                    "Pulse differs",
+                )
+
+
+def run_account(browser, mock, data):
+    run = browser.run
+    account = browser.account
+    ws, we = data["window"]["start"], data["window"]["end"]
+    window = ["--account", account, "--window-start", ws, "--window-end", we]
+    evidence = browser.evidence(ws, we)
+    command(run, "check", evidence, *window)
+    for key in ("baseline", "approved"):
+        kit.write_json_new(run / f"{key}.json", data[key])
+    command(run, "baseline", run / "baseline.json", "--account", account)
+    mock.assistant.seed_owned_products(account, data["baseline"]["owned_products"])
+    command(run, "prepare", run / "approved.json", *window)
+
+    def drive(path):
+        command(run, "ledger", "stage", "--messages", path)
+        for msg in kit.load_json(path)["messages"]:
+            out = sim_drive.drive_message(
+                kit,
+                run,
+                msg["id"],
+                browser.chat,
+                mock.assistant.record,
+                workdir=run / "readbacks",
+                paste=browser.paste,
+                check_link=browser.verify,
+            )
+            if (
+                out.state == "confirmed_unlinked"
+                and out.kind == "plan"
+                and out.stop.startswith("no record link")
+            ):
+                browser.recover_plan(msg)
+                continue
+            require(out.ok, f"{out.state}: {out.stop}")
+            print(out.kind, out.state, out.record_id, flush=True)
+
+    drive(kit.messages_path(run, account, ws, we))
+    pulse = data["pulse"]
+    comment, governed = run / "comment.txt", run / "governed.txt"
+    comment.write_bytes(pulse["comment"].encode())
+    governed.write_bytes(pulse["governed"].encode())
+    command(
+        run,
+        "pulse",
+        *window,
+        "--rating",
+        pulse["rating"],
+        "--category",
+        pulse["category"],
+        "--product",
+        pulse["product"],
+        "--comment-file",
+        comment,
+        "--governed-prompt",
+        governed,
+        "--ack-permanent",
+        account,
+    )
+    drive(kit.pulse_path(run, account, ws, we))
+    result = json.loads(command(run, "ledger", "verify"))
+    states = kit.state_map(kit.read_ledger(run))
+    require(
+        result["ok"]
+        and len(states) == data["expected"]["messages"] + 1
+        and all(v["state"] == "checked" for v in states.values()),
+        "Unfinished ledger",
+    )
+    print(
+        "OFFLINE PASS",
+        len(states),
+        "checked records,",
+        browser.turns,
+        "browser turns,",
+        result["entries"],
+        "verified events",
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Ask for the fictional account on each turn",
+    )
+    args = parser.parse_args()
+    data = generate_fictional_accounts.build_account(
+        "acme", 1, 1, 1226, date(2026, 12, 7), date(2026, 12, 13)
+    )
+    answer = (
+        f"{data['account']} for 7-13 December 2026.\n```json\n"
+        + json.dumps(data["packet"])
+        + "\n```"
+    )
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        patch.dict(
+            os.environ,
+            CS_CONSOLE_MCP_HOME=tmp,
+            UV_OFFLINE="1",
+            npm_config_offline="true",
+            CS_MCP_WRITE_ENABLED="0",
+            CSCONSOLE_ENABLE_MCP_WRITE="0",
+        ),
+        CSAMockServer(myagent_reply=answer) as mock,
+    ):
+        run = kit.resolve_run_dir(str(Path(tmp) / "run"), real=False)
+        options = ["--allowed-origins", mock.url]
+        if os.getenv("CHROME_PATH"):
+            options += ["--executable-path", os.environ["CHROME_PATH"]]
+        with browser_transport.server("playwright-browser", options, tmp) as call:
+            run_account(
+                Browser(call, mock, data["account"], run, args.interactive), mock, data
+            )
+
+
+if __name__ == "__main__":
+    main()

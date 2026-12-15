@@ -1,0 +1,1649 @@
+"""Run Cockpit: read-only run views, their endpoints, and the three panels in the browser."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import threading
+import urllib.error
+import urllib.request
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+import pytest
+
+from csconsole_myagent import local_app, run_views
+from csconsole_myagent.prompt_examples import CIRCUIT_PULSE_TEMPLATE
+from csconsole_myagent.simulator import CSAMockAssistant
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load(name: str):
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+gen = _load("generate_fictional_accounts")
+sim_drive = _load("sim_drive")
+kit = sim_drive.load_kit()
+
+METRO = "BU - METROPOLIS HEALTH ALLIANCE"
+INITECH = "BU - INITECH FINANCIAL LLC"
+
+
+@pytest.fixture(scope="module")
+def home(tmp_path_factory) -> Path:
+    base = tmp_path_factory.mktemp("cockpit")
+    fict = base / "fict"
+    gen.generate(fict)
+    runs = base / "home" / "runs"
+    work = base / "work"
+    for name, folder in (("metro-run", "bu-metropolis-health-alliance"), ("initech-run", "bu-initech-financial-llc")):
+        result = sim_drive.run_generated_account(kit, fict / folder, runs / name, CSAMockAssistant(), workdir=work / name)
+        assert result["ok"], result["error"]
+    shutil.copytree(runs / "metro-run", runs / "broken-run")
+    lines = (runs / "broken-run" / "ledger.jsonl").read_text().splitlines()
+    (runs / "broken-run" / "ledger.jsonl").write_text("\n".join(lines[:-1]) + "\n")
+    (runs / "empty-run").mkdir()
+    return base / "home"
+
+
+@pytest.fixture
+def use_home(home: Path, monkeypatch) -> Path:
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(home))
+    return home
+
+
+def test_runs_root_follows_the_home_override(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(tmp_path))
+    assert run_views.runs_root() == tmp_path / "runs"
+    monkeypatch.delenv("CS_CONSOLE_MCP_HOME")
+    assert run_views.runs_root() == Path.home() / ".csconsole-myagent" / "runs"
+
+
+@pytest.mark.parametrize("name", ["", "../metro-run", "a/b", ".hidden", "x" * 129, "metro-run/..", "..", "run\x00"])
+def test_resolve_run_refuses_anything_but_a_folder_name(use_home: Path, name: str):
+    with pytest.raises(run_views.RunViewError) as exc:
+        run_views.resolve_run(name)
+    assert exc.value.status == 400
+
+
+def test_resolve_run_refuses_missing_folders_and_symlinks(use_home: Path, tmp_path: Path):
+    with pytest.raises(run_views.RunViewError) as missing:
+        run_views.resolve_run("no-such-run")
+    assert missing.value.status == 404
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = use_home / "runs" / "linked-run"
+    link.symlink_to(outside)
+    try:
+        with pytest.raises(run_views.RunViewError) as linked:
+            run_views.resolve_run("linked-run")
+        assert linked.value.status == 404
+        assert "linked-run" not in [r["name"] for r in run_views.list_runs()["runs"]]
+    finally:
+        link.unlink()
+
+
+def test_list_runs(use_home: Path):
+    data = run_views.list_runs()
+    by = {r["name"]: r for r in data["runs"]}
+    assert set(by) == {"metro-run", "initech-run", "broken-run", "empty-run"}
+    assert by["metro-run"]["ok"] is True and by["metro-run"]["accounts"] == [METRO]
+    assert by["broken-run"]["ok"] is False
+    assert by["empty-run"] == {**by["empty-run"], "entries": 0, "messages": 0, "accounts": [], "ok": True}
+
+
+def test_list_runs_without_a_runs_folder(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(tmp_path))
+    assert run_views.list_runs() == {"ok": True, "root": str(tmp_path / "runs"), "runs": []}
+
+
+def test_ledger_view_timelines_and_milestones(use_home: Path):
+    metro = run_views.ledger_view("metro-run")
+    assert metro["chain"]["ok"] is True and metro["chain"]["problems"] == []
+    states = {m["state"] for m in metro["messages"]}
+    assert states == {"checked"}
+    plan = next(m for m in metro["messages"] if m["kind"] == "plan")
+    assert [s["to"] for s in plan["timeline"]] == ["staged", "pasted", "sent_unconfirmed", "confirmed_unlinked", "linked", "checked"]
+    assert plan["record_id"] and plan["blocking"] is False
+    initech = run_views.ledger_view("initech-run")
+    assert [m["event"] for m in initech["milestones"]] == ["NO_BARRIERS_STAGED"]
+    broken = run_views.ledger_view("broken-run")
+    assert broken["chain"]["ok"] is False and broken["chain"]["problems"]
+    empty = run_views.ledger_view("empty-run")
+    assert empty["messages"] == [] and empty["chain"]["ok"] is True
+
+
+def test_barrier_matrix(use_home: Path):
+    metro = run_views.barrier_matrix("metro-run")
+    [window] = metro["windows"]
+    rows = {r["candidate_id"]: r for r in window["rows"]}
+    assert rows["C1"]["decision"] == "exclude" and rows["C1"]["already_covered"] is True
+    assert rows["C1"]["gate"] == "excluded, nothing staged" and rows["C1"]["ledger_state"] == ""
+    assert rows["C2"]["decision"] == "approve" and rows["C2"]["gate"] == "passed the gate; message prepared"
+    assert rows["C2"]["ledger_state"] == "checked" and rows["C2"]["message_id"].startswith("B2@")
+    initech = run_views.barrier_matrix("initech-run")
+    assert initech["windows"][0]["no_barriers"] is True and initech["windows"][0]["rows"] == []
+    assert run_views.barrier_matrix("empty-run")["windows"] == []
+
+
+def test_barrier_matrix_reports_a_damaged_file(home: Path, tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(tmp_path))
+    shutil.copytree(home / "runs" / "metro-run", tmp_path / "runs" / "bad")
+    next((tmp_path / "runs" / "bad" / "decisions").iterdir()).write_text("{not json")
+    with pytest.raises(run_views.RunViewError, match="not valid JSON"):
+        run_views.barrier_matrix("bad")
+
+
+def _pulse(**overrides):
+    body = {"run": "metro-run", "account": METRO, "color": "Yellow", "category": "Adoption", "product": "", "comment": "Steady progress this week."}
+    body.update(overrides)
+    return run_views.pulse_draft(body)
+
+
+def test_pulse_draft_options_come_from_the_baseline(use_home: Path):
+    owned = run_views.owned_products("metro-run", METRO)
+    assert owned
+    opts = run_views.pulse_draft({"run": "metro-run", "account": METRO})
+    assert opts["options_only"] is True and opts["options"]["products"] == owned
+    assert opts["options"]["products_from_baseline"] is True
+    assert opts["options"]["colors"] == ["Green", "Yellow", "Red", "Gray"]
+    fallback = run_views.pulse_draft({"account": METRO})
+    assert fallback["options"]["products_from_baseline"] is False and len(fallback["options"]["products"]) > len(owned)
+
+
+def test_pulse_draft_builds_the_kit_text(use_home: Path):
+    product = run_views.owned_products("metro-run", METRO)[0]
+    result = _pulse(product=product, comment="  Steady   progress this week. ")
+    assert result["ok"] is True and result["errors"] == [] and result["sent"] is False
+    assert result["text"] == CIRCUIT_PULSE_TEMPLATE.format(
+        account=METRO, id_clause="", color="Yellow", category="Adoption", product=product, comment="Steady progress this week."
+    )
+    assert result["remaining"] == 255 - len("  Steady   progress this week. ")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "fragment"),
+    [
+        ({"comment": "x" * 256}, "exceeds 255"),
+        ({"comment": ""}, "comment is required"),
+        ({"comment": "=HYPERLINK(1)"}, "formula prefix"),
+        ({"comment": "line one\nline two"}, "control characters"),
+        ({"color": "amber"}, "exactly one of"),
+        ({"color": "Purple"}, "must be one of"),
+        ({"category": "relationship"}, "exactly one of"),
+        ({"product": "Not A Product"}, "not a recognized Cisco product"),
+        ({"product": "Webex Contact Center", "account": 'BU - "QUOTED"'}, "cannot carry"),
+        ({"account": ""}, "Choose an account"),
+    ],
+)
+def test_pulse_draft_refuses_bad_fields(use_home: Path, overrides: dict, fragment: str):
+    base = {"product": run_views.owned_products("metro-run", METRO)[0]}
+    result = _pulse(**{**base, **overrides})
+    assert result["ok"] is False and result["text"] == ""
+    assert any(fragment in e for e in result["errors"]), result["errors"]
+
+
+def test_pulse_draft_refuses_a_product_the_bu_does_not_own(use_home: Path):
+    owned = run_views.owned_products("metro-run", METRO)
+    other = next(p for p in sorted(run_views.VALID_CISCO_PRODUCTS) if p not in owned)
+    result = _pulse(product=other)
+    assert result["ok"] is False and any("not in this BU's owned products" in e for e in result["errors"])
+
+
+def test_pulse_draft_for_a_missing_run(use_home: Path):
+    with pytest.raises(run_views.RunViewError) as exc:
+        run_views.pulse_draft({"run": "gone", "account": METRO, "color": "Green"})
+    assert exc.value.status == 404
+
+
+@pytest.fixture
+def server(use_home: Path):
+    srv = local_app.create_app_server(port=0, idle_seconds=0)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    yield srv
+    srv.shutdown()
+    srv.server_close()
+
+
+def _post(srv, path: str, payload: dict, *, token: bool = True):
+    req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}{path}", data=json.dumps(payload).encode(), method="POST")
+    req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("X-CSConsole-Token", srv.csrf_token)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
+def test_endpoints(server):
+    status, data = _post(server, "/api/runs/list", {})
+    assert status == 200 and {r["name"] for r in data["runs"]} >= {"metro-run", "initech-run"}
+    status, data = _post(server, "/api/runs/ledger", {"run": "metro-run"})
+    assert status == 200 and data["chain"]["ok"] is True
+    status, data = _post(server, "/api/runs/barrier-matrix", {"run": "metro-run"})
+    assert status == 200 and data["windows"][0]["account"] == METRO
+    status, data = _post(server, "/api/pulse/draft", {"run": "metro-run", "account": METRO})
+    assert status == 200 and data["options_only"] is True
+
+
+def test_endpoints_refuse_bad_requests(server):
+    assert _post(server, "/api/runs/ledger", {"run": "../x"})[0] == 400
+    assert _post(server, "/api/runs/ledger", {"run": "missing"})[0] == 404
+    assert _post(server, "/api/runs/barrier-matrix", {})[0] == 400
+    assert _post(server, "/api/runs/list", {}, token=False)[0] == 403
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}/api/runs/list", timeout=10)
+    assert exc.value.code == 404
+
+
+def test_endpoints_never_write_to_the_runs(server, use_home: Path):
+    before = {p: p.read_bytes() for p in (use_home / "runs").rglob("*") if p.is_file()}
+    for path, body in (("/api/runs/list", {}), ("/api/runs/ledger", {"run": "metro-run"}), ("/api/runs/barrier-matrix", {"run": "metro-run"})):
+        assert _post(server, path, body)[0] == 200
+    assert {p: p.read_bytes() for p in (use_home / "runs").rglob("*") if p.is_file()} == before
+
+
+def test_markup_has_labels_and_no_send():
+    html = local_app.render_app_html("t")
+    for needle in (
+        'data-tab="runs"', 'data-panel="runs" hidden', '<label for="runs-select"', '<label for="pulse-comment"',
+        'aria-describedby="pulse-count"', 'role="radiogroup"', 'id="pulse-errors" class="error-text" role="alert"',
+        'id="ledger-chain" class="runs-chain" role="status"',
+    ):
+        assert needle in html, needle
+    panel = html.split('data-panel="runs"', 1)[1].split("</main>", 1)[0]
+    assert "Send" not in panel.replace("There is no Send", "")
+
+
+def _chrome_or_skip() -> None:
+    chrome = os.environ.get("CHROME_PATH") or "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    if not Path(chrome).is_file():
+        pytest.skip("Google Chrome is not installed")
+
+
+@contextmanager
+def _browser_session():
+    from playwright.sync_api import sync_playwright
+
+    from video.capture_browser import launch_capture_browser
+
+    with (
+        sync_playwright() as pw,
+        closing(launch_capture_browser(pw, "consoleiq-run-cockpit-profile")) as browser,
+        closing(browser.new_context(viewport={"width": 1440, "height": 900})) as context,
+    ):
+        page = context.new_page()
+        page.set_default_timeout(10000)
+        yield page
+
+
+def test_cockpit_panels_in_the_browser(server, monkeypatch):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    monkeypatch.setattr(local_app, "read_clipboard", lambda: "")
+    errors: list[str] = []
+    with _browser_session() as page:
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        page.goto(f"http://127.0.0.1:{server.server_address[1]}/?tab=runs", wait_until="domcontentloaded")
+        page.wait_for_selector('[data-panel="runs"]:not([hidden])')
+        page.wait_for_function("() => !document.getElementById('runs-select').disabled")
+        page.select_option("#runs-select", "metro-run")
+        page.wait_for_selector("#ledger-chain .pill-green")
+        assert "Chain verified" in page.inner_text("#ledger-chain")
+        assert page.locator("#ledger-timeline article.runs-msg").count() == 6
+        assert page.get_attribute("#ledger-card", "aria-busy") == "false"
+        page.wait_for_selector("#matrix-body table.md-table")
+        assert page.locator("#matrix-body .md-table-wrap").evaluate("node => node.scrollWidth <= node.clientWidth")
+        assert page.locator("#matrix-body th, #matrix-body td .pill").evaluate_all("""nodes => nodes.every(node => {
+            const words = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+            const range = document.createRange();
+            while (words.nextNode()) {
+                const text = words.currentNode;
+                for (const match of text.data.matchAll(/[^ ]+/g)) {
+                    range.setStart(text, match.index);
+                    range.setEnd(text, match.index + match[0].length);
+                    if (range.getClientRects().length > 1) return false;
+                }
+            }
+            return true;
+        })""")
+        matrix = page.inner_text("#matrix-body")
+        assert "passed the gate; message prepared" in matrix and "excluded, nothing staged" in matrix
+        assert page.locator("#matrix-body .judged-card").count() == 2
+        assert "Evaluated SRs" in matrix and "Configuration question" in matrix
+        page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+        badge = page.locator("#ledger-timeline .ledger-hash").first
+        badge.focus()
+        page.keyboard.press("Enter")
+        page.wait_for_function("() => document.querySelector('.ledger-hash').textContent === 'Copied'")
+        assert page.evaluate("navigator.clipboard.readText()") == badge.get_attribute("title")
+        page.locator("#ledger-timeline .record-copy").first.click()
+        page.wait_for_function("() => document.querySelector('.record-copy').textContent === 'Copied'")
+        assert page.evaluate("navigator.clipboard.readText()") == page.locator(".record-copy").first.get_attribute("title")
+        from test_accessibility_contrast import _scan, _set_theme
+
+        contrast: list[str] = []
+        for theme in ("light", "dark"):
+            _set_theme(page, theme)
+            assert _scan(page, '[data-panel="runs"]', f"{theme}/runs", contrast) > 20
+        assert contrast == []
+        for width in (390, 720, 1440):
+            page.set_viewport_size({"width": width, "height": 844})
+            page.wait_for_timeout(100)
+            overflow = page.evaluate("() => [document.documentElement.scrollWidth, document.documentElement.clientWidth]")
+            assert overflow[0] <= overflow[1], (width, overflow)
+        page.set_viewport_size({"width": 1440, "height": 900})
+
+        assert page.is_enabled("#pulse-comment") and page.is_disabled("#btn-pulse-copy")
+        page.check('input[name="pulse-color"][value="Yellow"]')
+        page.select_option("#pulse-category", "Adoption")
+        page.select_option("#pulse-product", index=1)
+        page.fill("#pulse-comment", "x" * 254 + "🚀")
+        assert page.inner_text("#pulse-count") == "0 characters left"
+        page.fill("#pulse-comment", "Steady progress this week.")
+        assert page.inner_text("#pulse-count") == f"{255 - len('Steady progress this week.')} characters left"
+        page.wait_for_function("() => !document.getElementById('btn-pulse-copy').disabled")
+        assert page.inner_text("#pulse-preview").startswith(f"Please create/update Customer Pulse for Account {METRO}: Color: Yellow")
+        if output := os.environ.get("CONSOLEIQ_COCKPIT_CAPTURE"):
+            page.locator("#toast").wait_for(state="hidden")
+            folder = Path(output)
+            folder.mkdir(parents=True, exist_ok=True)
+            for width, height in ((1440, 900), (390, 844)):
+                page.set_viewport_size({"width": width, "height": height})
+                for panel in ("ledger", "matrix", "pulse"):
+                    page.locator(f"#{panel}-card").evaluate("node => node.scrollIntoView({block: 'start', behavior: 'instant'})")
+                    page.screenshot(path=folder / f"{panel}-{width}x{height}.png", animations="disabled",
+                                    mask=[page.locator("#runs-root")])
+        page.fill("#pulse-comment", "=SUM(A1)")
+        page.wait_for_function("() => document.getElementById('pulse-errors').textContent.includes('formula prefix')")
+        assert page.is_disabled("#btn-pulse-copy") and page.is_hidden("#pulse-preview")
+
+        page.select_option("#runs-select", "initech-run")
+        page.wait_for_function("() => !document.getElementById('pulse-comment').disabled")
+        assert page.input_value("#pulse-account") == INITECH
+        assert page.input_value("#pulse-comment") == ""
+        assert page.locator('input[name="pulse-color"]:checked').count() == 0
+        assert page.is_disabled("#btn-pulse-copy") and page.is_hidden("#pulse-preview")
+
+        page.select_option("#runs-select", "broken-run")
+        page.wait_for_selector("#matrix-body .error-text")
+        assert "Ledger verification failed" in page.inner_text("#matrix-body")
+        page.wait_for_selector("#ledger-chain .pill-red")
+        assert page.locator("#ledger-chain ul li").count() >= 1
+        page.select_option("#runs-select", "empty-run")
+        page.wait_for_function("() => document.getElementById('ledger-timeline').textContent.includes('nothing has been staged')")
+        assert "No barrier review in this run yet" in page.inner_text("#matrix-body")
+        assert page.is_disabled("#pulse-comment") and page.is_visible("#pulse-disabled-note")
+
+        page.route("**/api/runs/ledger", lambda route: route.fulfill(status=500, content_type="application/json", body='{"ok": false, "message": "Could not read the run folder."}'))
+        page.select_option("#runs-select", "initech-run")
+        page.wait_for_selector("#ledger-chain .error-text")
+        assert "Could not read the run folder." in page.inner_text("#ledger-chain")
+        assert "No barriers staged" in page.inner_text("#matrix-body")
+        assert errors == []
+
+
+def test_cockpit_empty_state_in_the_browser(monkeypatch, tmp_path: Path):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(tmp_path))
+    monkeypatch.setattr(local_app, "read_clipboard", lambda: "")
+    srv = local_app.create_app_server(port=0, idle_seconds=0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with _browser_session() as page:
+            page.goto(f"http://127.0.0.1:{srv.server_address[1]}/?tab=runs", wait_until="domcontentloaded")
+            page.wait_for_function("() => document.getElementById('runs-status').textContent.includes('No run folders yet')")
+            assert page.is_disabled("#runs-select") and page.is_disabled("#pulse-comment")
+            assert page.inner_text("#runs-root") == str(tmp_path / "runs")
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.wait_for_timeout(100)
+            overflow = page.evaluate("() => [document.documentElement.scrollWidth, document.documentElement.clientWidth]")
+            assert overflow[0] <= overflow[1], overflow
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_timeline_exposes_exact_entry_hashes_and_link_status(use_home):
+    entries = kit.read_ledger(use_home / "runs" / "metro-run")
+    hashes = {e["n"]: e["hash"] for e in entries}
+    for message in run_views.ledger_view("metro-run")["messages"]:
+        assert message["link_status"] == "Linked"
+        assert all(step["hash"] == hashes[step["n"]] for step in message["timeline"])
+    assert all(m["link_status"] == "Unverified" for m in run_views.ledger_view("broken-run")["messages"])
+
+
+def test_judged_matrix_before_approval_and_unlinked_record(home, tmp_path):
+    run = tmp_path / "review"
+    shutil.copytree(home / "runs" / "metro-run", run)
+    shutil.rmtree(run / "decisions")
+    [window] = run_views.barrier_matrix("review", tmp_path)["windows"]
+    assert window["account"] == METRO and window["window_start"] == "2026-11-30"
+    assert len(window["evaluated_srs"]) == 3
+    assert len(window["rows"]) == 2 and all(r["decision"] == "undecided" for r in window["rows"])
+    [issue] = window["excluded_issues"]
+    assert issue["reason_excluded"] and issue["sr_number"] in {s["sr_number"] for s in window["evaluated_srs"]}
+    assert issue["sr_number"] not in {s for r in window["rows"] for s in r["linked_sr_numbers"]}
+    assert all(r["gate"] == "no decision recorded" for r in window["rows"])
+    waiting = tmp_path / "waiting"
+    gen.generate(tmp_path / "fictional")
+    result = sim_drive.run_generated_account(
+        kit, tmp_path / "fictional/bu-initech-financial-llc", waiting,
+        CSAMockAssistant(inject_mismatch=True), workdir=tmp_path / "work",
+    )
+    assert not result["ok"]
+    assert run_views.ledger_view("waiting", tmp_path)["messages"][0]["link_status"] == "Unlinked"
+
+
+def test_cockpit_hash_controls_cards_and_unicode_counter():
+    for text in ("ledger-hash", "judged-card", "Evaluated SRs", "Array.from(c.comment.value).length",
+                 "Copy SHA-256", "Copy record ID"):
+        assert text in local_app.SCRIPT
+
+
+def test_matrix_withholds_unverified_states(use_home):
+    damaged = run_views.barrier_matrix("broken-run")
+    assert not any(row["ledger_state"] for w in damaged["windows"] for row in w["rows"])
+    assert damaged["ledger_verified"] is False
+    assert run_views.barrier_matrix("metro-run")["ledger_verified"] is True
+
+
+@pytest.mark.parametrize("scenario", ["switch", "empty", "refresh", "options"])
+def test_cockpit_late_replies(scenario):
+    """Exercise the shipped handlers with explicit control over response order."""
+    import subprocess
+
+    start = local_app.SCRIPT.index("const RUNS = ")
+    handlers = local_app.SCRIPT[start:local_app.SCRIPT.index("async function boot()", start)]
+    cases = Path(__file__).with_name("cockpit_races.js").read_text(encoding="utf-8")
+    subprocess.run(["node", "-", scenario], input=handlers + cases, text=True, check=True, timeout=10)
+
+
+def test_failed_browser_launch_releases_playwright(monkeypatch):
+    api = pytest.importorskip("playwright.sync_api")
+    from video import capture_browser
+
+    def fail_launch(*args):
+        raise RuntimeError("simulated Chrome launch failure")
+
+    monkeypatch.setattr(capture_browser, "launch_capture_browser", fail_launch)
+    with pytest.raises(RuntimeError, match="simulated Chrome launch failure"), _browser_session():
+        pytest.fail("launch should have failed")
+    with api.sync_playwright() as pw:
+        assert pw.chromium is not None
+
+
+def test_ledger_searches_before_paging_and_keeps_run_totals(server):
+    def page(**filters):
+        status, data = _post(server, "/api/runs/ledger", {"run": "metro-run", "limit": 2, **filters})
+        assert status == 200
+        return data
+
+    first = page()
+    assert len(first["messages"]) == 2 and first["matched"] == 6
+    assert first["states"] == {"checked": 6}
+    assert first["kinds"] == {"plan": 4, "pulse": 1, "barrier": 1}
+    last = page(page=3)
+    assert last["page"] == 3 and last["pages"] == 3
+    target = last["messages"][-1]
+    for query in (target["id"].upper(), target["record_id"].lower(), target["timeline"][-1]["hash"][3:18]):
+        found = page(query=query, state="checked", kind=target["kind"])
+        assert found["messages"] == [target] and found["matched"] == 1
+        assert found["chain"] == first["chain"]
+    assert page(query="metropolis", kind="plan")["matched"] == 4
+    assert page(message_id=target["id"][:-1])["matched"] == 0
+    assert page(message_id=target["id"])["messages"] == [target]
+    assert page(query=".*")["messages"] == []
+    assert page(state="blocking")["matched"] == 0
+    for bad in ({"limit": 501}, {"page": -1}, {"page": True}, {"query": []}, {"kind": {}}, {"query": "x" * 257}):
+        assert _post(server, "/api/runs/ledger", {"run": "metro-run", **bad})[0] == 400
+
+
+def test_review_steps_match_audit_and_survive_filtering(home, tmp_path):
+    run = tmp_path / "interrupted"
+    result = sim_drive.run_generated_account(
+        kit, home.parent / "fict/bu-initech-financial-llc", run,
+        CSAMockAssistant(inject_mismatch=True), workdir=tmp_path / "work",
+    )
+    assert not result["ok"]
+    before = (run / "ledger.jsonl").read_bytes()
+    report = run_views.audit.audit_run(run)
+    assert report["review_status"] == "BLOCKED"
+    data = run_views.ledger_view(run.name, tmp_path, state="blocking")
+    [blocked] = data["messages"]
+    assert blocked["guidance"] == report["reconciliation"][0]["action"]
+    assert blocked["blocking"] and "Never resend" in blocked["guidance"]
+    assert not blocked["record_id"] and "close_prompt" not in blocked
+    hidden = run_views.ledger_view(run.name, tmp_path, query="not-present")
+    assert not hidden["messages"] and hidden["chain"]["blocking"] == [blocked["id"]]
+    assert (run / "ledger.jsonl").read_bytes() == before
+    (run / "ledger.jsonl").write_bytes(before + b"{}\n")
+    damaged = run_views.ledger_view(run.name, tmp_path)
+    assert not damaged["chain"]["ok"]
+    assert all(not m["guidance"] and not m["blocking"] for m in damaged["messages"])
+
+
+def test_ledger_keyboard_search_and_barrier_drilldown(server):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _browser_session() as page:
+        page.goto(f"http://127.0.0.1:{server.server_address[1]}/?tab=runs", wait_until="domcontentloaded")
+        page.wait_for_function("() => !document.getElementById('runs-select').disabled")
+        page.select_option("#runs-select", "metro-run")
+        page.wait_for_selector("#ledger-chain .pill-green")
+        assert page.locator("#ledger-query").count() == 1
+        page.focus("#runs-select")
+        page.keyboard.press("Tab")
+        page.keyboard.press("Tab")
+        page.keyboard.press("Enter")
+        assert page.evaluate("document.activeElement.id") == "ledger-title"
+        page.keyboard.press("Tab")
+        assert page.evaluate("document.activeElement.id") == "ledger-query"
+        page.keyboard.type("M2@")
+        page.keyboard.press("Enter")
+        page.wait_for_function("() => document.querySelectorAll('#ledger-timeline article').length === 1")
+        assert "M2@" in page.inner_text("#ledger-timeline")
+        page.keyboard.press("Tab")
+        assert page.evaluate("document.activeElement.id") == "ledger-state"
+        page.keyboard.press("End")
+        page.select_option("#ledger-kind", "pulse")
+        page.wait_for_selector("#ledger-empty")
+        assert "6 messages" in page.inner_text("#ledger-chain")
+        page.locator("#ledger-clear").press("Enter")
+        page.wait_for_function("() => document.querySelectorAll('#ledger-timeline article').length === 6")
+        page.locator("#matrix-body .ledger-jump").press("Enter")
+        page.wait_for_selector("#ledger-return:not([hidden])")
+        assert "B2@" in page.inner_text("#ledger-timeline")
+        assert page.locator("#ledger-timeline article").count() == 1
+        page.locator("#ledger-return").press("Enter")
+        assert page.evaluate("document.activeElement.classList.contains('ledger-jump')")
+        page.select_option("#runs-select", "broken-run")
+        page.wait_for_selector("#ledger-chain .pill-red")
+        assert not page.locator(".ledger-jump, .record-copy, .ledger-hash").count()
+        assert not page.input_value("#ledger-query")
+        assert page.is_hidden("#ledger-return")
+
+
+def _large_run(folder):
+    """One pending paste beyond the original 500-message display limit."""
+    from csconsole_myagent import ledger_verify
+
+    folder.mkdir(parents=True)
+    tip = "GENESIS"
+    with (folder / "ledger.jsonl").open("w", encoding="utf-8") as out:
+        for n in range(1, 503):
+            mid = f"M{min(n, 501)}@metropolis"
+            entry = {
+                "n": n, "id": mid, "prev": tip, "account": METRO, "kind": "plan",
+                "to": "pasted" if n == 502 else "staged", "sha256": ledger_verify.sha256_text(mid),
+            }
+            tip = entry["hash"] = ledger_verify._entry_hash(entry)
+            out.write(json.dumps(entry) + "\n")
+    ledger_verify.head_path(folder).write_text(json.dumps({"entries": 502, "hash": tip}), encoding="utf-8")
+
+
+def test_large_run_keeps_late_blockers_visible(tmp_path):
+    _large_run(tmp_path / "long")
+    first = run_views.ledger_view("long", tmp_path)
+    assert first["chain"]["ok"] and first["truncated"]
+    assert first["matched"] == 501 and len(first["messages"]) == 500
+    assert first["chain"]["blocking"] == ["M501@metropolis"]
+    late = run_views.ledger_view("long", tmp_path, state="blocking")
+    assert late["matched"] == 1 and late["messages"][0]["blocking"]
+    assert run_views.ledger_view("long", tmp_path, page=2)["messages"] == late["messages"]
+    assert run_views.ledger_view("long", tmp_path, query="m501")["messages"] == late["messages"]
+
+
+def test_large_run_navigation_and_review(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    folder = use_home / "runs" / "large-run"
+    _large_run(folder)
+    try:
+        with _browser_session() as page:
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/?tab=runs", wait_until="domcontentloaded")
+            page.wait_for_function("() => !document.getElementById('runs-select').disabled")
+            page.select_option("#runs-select", "large-run")
+            page.wait_for_selector("#ledger-blockers")
+            assert "501 messages" in page.inner_text("#ledger-chain")
+            page.locator("#ledger-next").press("Enter")
+            page.wait_for_function("() => document.getElementById('ledger-count').textContent.includes('26 to 50')")
+            page.locator("#ledger-blockers").press("Enter")
+            page.wait_for_selector(".ledger-guidance")
+            assert "Never resend" in page.inner_text(".ledger-guidance")
+            assert "M501@" in page.inner_text("#ledger-timeline")
+            assert page.locator("#ledger-timeline article").count() == 1
+            page.fill("#ledger-query", "no-match")
+            page.locator("#ledger-query").press("Enter")
+            page.wait_for_selector("#ledger-empty")
+            assert "1 blocking" in page.inner_text("#ledger-chain")
+            assert page.is_visible("#ledger-blockers")
+            page.locator("#ledger-blockers").press("Enter")
+            page.wait_for_selector(".ledger-guidance")
+            page.set_viewport_size({"width": 390, "height": 844})
+            assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+            page.locator("#ledger-timeline .ledger-hash").last.press("Enter")
+            page.locator("#ledger-timeline .ledger-hash").last.wait_for(state="visible")
+            assert page.locator("#ledger-timeline .runs-step").first.inner_text().startswith("Staged")
+    finally:
+        shutil.rmtree(folder)
+
+
+def test_ledger_search_recovers_after_network_failure(server):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _browser_session() as page:
+        page.goto(f"http://127.0.0.1:{server.server_address[1]}/?tab=runs", wait_until="domcontentloaded")
+        page.wait_for_function("() => !document.getElementById('runs-select').disabled")
+        page.select_option("#runs-select", "metro-run")
+        page.wait_for_selector(".ledger-jump")
+        page.route("**/api/runs/ledger", lambda route: route.abort(), times=1)
+        page.locator("#ledger-query").press("Enter")
+        page.wait_for_selector("#ledger-chain .error-text")
+        assert not page.locator(".ledger-jump, .record-copy").count()
+        page.locator("#ledger-clear").click()
+        page.wait_for_selector("#ledger-chain .pill-green")
+        assert page.locator(".ledger-jump").count() == 1
+        changed = run_views.ledger_view("metro-run")
+        changed["chain"]["tip"] = "f" * 64
+        page.route("**/api/runs/ledger", lambda route: route.fulfill(json=changed), times=1)
+        page.locator("#ledger-query").press("Enter")
+        page.wait_for_selector("#matrix-body .error-text")
+        assert page.locator(".ledger-jump, #matrix-body td:last-child .pill").count() == 0
+
+
+@pytest.mark.parametrize("change", ["account", "window", "body", "duplicate", "decision", "checksum", "kind"])
+def test_barrier_navigation_refuses_inconsistent_evidence(home, tmp_path, change):
+    run = tmp_path / "review"
+    shutil.copytree(home / "runs" / "metro-run", run)
+    path = next((run / "decisions").glob("*.json"))
+    if change == "decision":
+        data = json.loads(path.read_text())
+        data["decisions"][1]["basis"] = "Edited after review."
+    else:
+        path = run / "messages" / path.name
+        data = json.loads(path.read_text())
+        msg = next(m for m in data["messages"] if m["kind"] == "barrier")
+        if change == "account":
+            msg["account"] = INITECH
+        elif change == "window":
+            data["window_end"] = "2026-12-14"
+        elif change == "body":
+            msg["text"] += " Edited after staging."
+        elif change == "duplicate":
+            data["messages"].append(msg)
+        elif change == "checksum":
+            msg["sha256"] = "0" * 64
+        elif change == "kind":
+            msg["kind"] = "plan"
+    path.write_text(json.dumps(data))
+    matrix = run_views.barrier_matrix("review", tmp_path)
+    assert matrix["ledger_verified"] is True
+    [row] = [r for r in matrix["windows"][0]["rows"] if r["decision"] == "approve"]
+    assert row["ledger_state"] == "" and row["message_id"] == ""
+    assert "verify" in row["gate"].lower()
+
+
+def test_directory_batches_reach_old_runs_and_refuse_a_changed_listing(server, use_home):
+    root = use_home / "runs"
+    folders = [root / f"batch-{n:03d}" for n in range(205)]
+    try:
+        for folder in folders:
+            folder.mkdir()
+            os.utime(folder, (1000, 1000))
+        result = []
+        snapshot = ""
+        while True:
+            status, data = _post(server, "/api/runs/list", {"limit": 40, "offset": len(result), "snapshot": snapshot})
+            assert status == 200 and 0 < len(data["runs"]) <= 40
+            assert not snapshot or snapshot == data["snapshot"]
+            snapshot = data["snapshot"]
+            result.extend(r["name"] for r in data["runs"])
+            if len(result) >= data["total"]:
+                break
+        assert len(result) == len(set(result)) == 209
+        assert result[-205:] == [p.name for p in folders]
+        folders[0].rmdir()
+        assert _post(server, "/api/runs/list", {"offset": 40, "snapshot": snapshot})[0] == 409
+    finally:
+        for folder in folders:
+            if folder.exists():
+                folder.rmdir()
+
+
+@pytest.mark.parametrize("args", [{"limit": True}, {"limit": 201}, {"limit": 0}, {"offset": -1}, {"offset": 3}, {"snapshot": []}])
+def test_directory_rejects_invalid_batch(server, args):
+    assert _post(server, "/api/runs/list", args)[0] == 400
+
+
+def test_directory_separates_damage_from_blockers_and_ignores_links(tmp_path, home):
+    root = tmp_path / "runs"
+    _large_run(root / "review")
+    shutil.copytree(root / "review", root / "damage")
+    (root / "damage" / "ledger.head").write_text("{}")
+    (root / "bad..folder").mkdir()
+    (root / "linked").mkdir()
+    (root / "linked" / "baseline").symlink_to(home / "runs" / "metro-run" / "baseline", target_is_directory=True)
+    (root / "linked" / "ledger.jsonl").symlink_to(root / "review" / "ledger.jsonl")
+    rows = {r["name"]: r for r in run_views.list_runs(root)["runs"]}
+    assert set(rows) == {"review", "damage", "linked"}
+    assert rows["review"]["blocking"] == 1 and rows["review"]["ledger_accounts"] == [METRO]
+    assert not rows["damage"]["ok"] and rows["damage"]["blocking"] == 0
+    assert not rows["linked"]["accounts"] and not rows["linked"]["ok"]
+    with pytest.raises(run_views.RunViewError):
+        run_views.ledger_view("linked", root)
+
+
+def test_directory_search_review_and_recovery(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    root = use_home / "runs"
+    old = root / "archived-review"
+    _large_run(old)
+    os.utime(old, (100, 100))
+    extras = [root / f"history-{n:03d}" for n in range(201)]
+    try:
+        for folder in extras:
+            folder.mkdir()
+        before = {p: p.read_bytes() for p in old.iterdir()}
+        with _browser_session() as page:
+            errors = []
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+
+            def stop_batch(route):
+                if route.request.post_data_json.get("offset"):
+                    route.abort()
+                else:
+                    route.continue_()
+
+            page.route("**/api/runs/list", stop_batch)
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/?tab=runs", wait_until="domcontentloaded")
+            page.wait_for_selector("#run-query")
+            page.wait_for_function("() => document.querySelector('#runs-status').textContent.includes('incomplete')")
+            assert "206" in page.inner_text("#runs-status")
+            page.unroute("**/api/runs/list", stop_batch)
+            page.locator("#btn-runs-refresh").press("Enter")
+            page.wait_for_function("() => document.querySelector('#runs-status').textContent.includes('206 of 206')")
+            assert page.locator("#run-results button").count() == 5
+            page.locator("#run-next").press("Enter")
+            assert "6 to 10" in page.inner_text("#run-range")
+            page.select_option("#runs-select", "metro-run")
+            page.wait_for_selector("#ledger-chain .pill-green")
+            page.fill("#run-query", "MeTrOpOlIs")
+            page.locator("#run-blocked").press("Enter")
+            assert page.locator("#run-results button").count() == 1
+            assert "archived-review" in page.inner_text("#run-results")
+            assert "metro-run" in page.inner_text("#run-active")
+            assert page.input_value("#runs-select") == "metro-run"
+            for w in (390, 720, 1440):
+                page.set_viewport_size({"width": w, "height": 900})
+                assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+            page.locator("#run-results button").press("Enter")
+            page.wait_for_selector("#ledger-blockers")
+            assert page.evaluate("document.activeElement.id") == "ledger-title"
+            assert page.input_value("#runs-select") == "archived-review"
+            page.locator("#run-damaged").press("Enter")
+            assert "broken-run" in page.inner_text("#run-results")
+            page.fill("#run-query", "missing")
+            assert "No matching" in page.inner_text("#run-results")
+            page.locator("#run-clear").press("Enter")
+            assert page.input_value("#run-query") == "" and "archived-review" in page.inner_text("#run-active")
+            assert not errors
+        assert before == {p: p.read_bytes() for p in old.iterdir()}
+    finally:
+        shutil.rmtree(old)
+        for folder in extras:
+            folder.rmdir()
+
+
+def test_pulse_edits_stay_in_tab_by_folder_and_account(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    root = use_home / "runs"
+    other = root / "second-metro"
+    shutil.copytree(root / "metro-run", other)
+    try:
+        for p in (root / "initech-run" / "baseline").glob("*.json"):
+            shutil.copyfile(p, other / "baseline" / ("other-" + p.name))
+        with _browser_session() as page:
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/?tab=runs", wait_until="domcontentloaded")
+            page.wait_for_selector("#pulse-discard", state="attached")
+            page.wait_for_selector("#runs-select:enabled")
+            page.select_option("#runs-select", other.name)
+            page.wait_for_selector("#pulse-account:enabled")
+            page.select_option("#pulse-account", METRO)
+            page.wait_for_selector("#pulse-comment:enabled")
+            page.check('input[name="pulse-color"][value="Yellow"]')
+            page.select_option("#pulse-category", "Adoption")
+            page.select_option("#pulse-product", index=1)
+            page.fill("#pulse-comment", "Meet again on Friday.")
+            page.select_option("#pulse-account", INITECH)
+            page.wait_for_selector("#pulse-comment:enabled")
+            assert page.input_value("#pulse-comment") == ""
+            page.fill("#pulse-comment", "Second account only")
+            page.select_option("#pulse-account", METRO)
+            page.wait_for_selector("#btn-pulse-copy:enabled")
+            assert "Meet again on Friday." in page.inner_text("#pulse-preview")
+            assert METRO in page.inner_text("#pulse-draft-state")
+            page.select_option("#runs-select", "metro-run")
+            page.wait_for_selector("#pulse-comment:enabled")
+            assert page.input_value("#pulse-comment") == ""
+            page.select_option("#runs-select", other.name)
+            page.wait_for_selector("#btn-pulse-copy:enabled")
+            assert page.input_value("#pulse-account") == METRO
+            assert not page.evaluate("JSON.stringify([localStorage,sessionStorage]).includes('Meet again on Friday.')")
+            page.locator("#btn-runs-refresh").press("Enter")
+            page.wait_for_selector("#btn-pulse-copy:enabled")
+            assert "Meet again on Friday." in page.inner_text("#pulse-preview")
+            page.locator("#pulse-discard").press("Enter")
+            assert page.input_value("#pulse-comment") == ""
+            assert page.is_disabled("#btn-pulse-copy") and page.is_hidden("#pulse-preview")
+            page.select_option("#pulse-account", INITECH)
+            page.wait_for_selector("#pulse-comment:enabled")
+            assert page.input_value("#pulse-comment") == "Second account only"
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_selector("#runs-select:enabled")
+            page.select_option("#runs-select", other.name)
+            page.wait_for_selector("#pulse-comment:enabled")
+            assert page.input_value("#pulse-comment") == ""
+    finally:
+        shutil.rmtree(other)
+
+
+def test_pulse_refresh_requires_new_owned_product_before_copy(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    root = use_home / "runs"
+    other = root / "changed-products"
+    shutil.copytree(root / "metro-run", other)
+    try:
+        with _browser_session() as page:
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/?tab=runs", wait_until="domcontentloaded")
+            page.wait_for_selector("#runs-select:enabled")
+            page.select_option("#runs-select", other.name)
+            page.wait_for_selector("#pulse-comment:enabled")
+            page.check('input[name="pulse-color"][value="Green"]')
+            page.select_option("#pulse-category", "Adoption")
+            page.select_option("#pulse-product", index=1)
+            page.fill("#pulse-comment", "Retain only the comment and current options.")
+            page.wait_for_selector("#btn-pulse-copy:enabled")
+            chosen = page.input_value("#pulse-product")
+            path = next((other / "baseline").glob("*.json"))
+            data = json.loads(path.read_text())
+            data["owned_products"] = ["Duo" if chosen != "Duo" else "Webex"]
+            path.write_text(json.dumps(data))
+            page.locator("#btn-runs-refresh").press("Enter")
+            page.wait_for_selector("#pulse-comment:enabled")
+            assert page.input_value("#pulse-comment") == "Retain only the comment and current options."
+            assert page.input_value("#pulse-product") == ""
+            assert page.is_disabled("#btn-pulse-copy") and page.is_hidden("#pulse-preview")
+            assert "choose a product" in page.inner_text("#pulse-draft-state").lower()
+    finally:
+        shutil.rmtree(other)
+
+
+def test_directory_tracks_new_ledger_evidence_and_read_failures(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _browser_session() as page:
+        page.goto(f"http://127.0.0.1:{server.server_address[1]}/?tab=runs", wait_until="domcontentloaded")
+        page.wait_for_selector("#runs-select:enabled")
+        page.select_option("#runs-select", "metro-run")
+        page.wait_for_selector("#ledger-chain .pill-green")
+        page.fill("#run-query", "metro-run")
+        assert "No blockers" in page.inner_text("#run-results")
+        page.route("**/api/runs/ledger", lambda route: route.abort(), times=1)
+        page.locator("#ledger-query").press("Enter")
+        page.wait_for_selector("#ledger-chain .error-text")
+        assert "Unverified" in page.inner_text("#run-results")
+        assert "Unverified" in page.locator("#runs-select option:checked").inner_text()
+        page.locator("#ledger-clear").press("Enter")
+        page.wait_for_selector("#ledger-chain .pill-green")
+        assert "No blockers" in page.inner_text("#run-results")
+        page.route("**/api/runs/ledger", lambda route: route.fulfill(json=run_views.ledger_view("broken-run")), times=1)
+        page.locator("#ledger-query").press("Enter")
+        page.wait_for_selector("#ledger-chain .pill-red, #ledger-chain .error-text")
+        assert "Unverified" in page.inner_text("#run-results")
+        assert not page.locator(".record-copy, .ledger-hash, .ledger-jump").count()
+
+
+def test_mismatched_run_reply_never_replaces_a_selected_ledger(server):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _browser_session() as page:
+        page.goto(f"http://127.0.0.1:{server.server_address[1]}/?tab=runs", wait_until="domcontentloaded")
+        page.wait_for_selector("#runs-select:enabled")
+        page.select_option("#runs-select", "metro-run")
+        page.wait_for_selector("#ledger-chain .pill-green")
+        wrong = run_views.ledger_view("initech-run")
+        page.route("**/api/runs/ledger", lambda route: route.fulfill(json=wrong), times=1)
+        page.locator("#ledger-query").press("Enter")
+        page.wait_for_function("() => document.getElementById('ledger-card').getAttribute('aria-busy') === 'false'")
+        assert INITECH not in page.inner_text("#ledger-timeline")
+        assert "different run" in page.inner_text("#ledger-chain")
+        assert not page.locator(".record-copy, .ledger-hash, .ledger-jump").count()
+
+
+@pytest.mark.parametrize("filename", ["ledger.jsonl", "ledger.head"])
+def test_scan_refuses_in_place_change_between_pages(tmp_path, filename):
+    _large_run(tmp_path / "older")
+    _large_run(tmp_path / "newer")
+    os.utime(tmp_path / "older", (1, 1))
+    first = run_views.list_runs(tmp_path, limit=1)
+    assert first["runs"][0]["name"] == "newer" and first["runs"][0]["ok"]
+    folder = tmp_path / "newer"
+    original = folder.stat().st_mtime_ns
+    path = folder / filename
+    stamp = path.stat().st_mtime_ns
+    with path.open("r+b") as out:
+        out.write(b"!")
+    os.utime(path, ns=(stamp + 1_000_000_000, stamp + 1_000_000_000))
+    assert folder.stat().st_mtime_ns == original
+    with pytest.raises(run_views.RunViewError) as exc:
+        run_views.list_runs(tmp_path, limit=1, offset=1, snapshot=first["snapshot"])
+    assert exc.value.status == 409
+    updated = run_views.list_runs(tmp_path, limit=1)["runs"][0]
+    assert not updated["ok"] and not updated["blocking"]
+
+
+def test_scan_rechecks_earlier_evidence_when_last_batch_finishes(tmp_path, monkeypatch):
+    _large_run(tmp_path / "older")
+    _large_run(tmp_path / "newer")
+    os.utime(tmp_path / "older", (1, 1))
+    first = run_views.list_runs(tmp_path, limit=1)
+    verify = run_views.audit.verified_snapshot
+    reads = []
+
+    def change_during_last_batch(run):
+        reads.append(run.name)
+        result = verify(run)
+        (tmp_path / "newer" / "ledger.head").write_text("{}")
+        return result
+
+    monkeypatch.setattr(run_views.audit, "verified_snapshot", change_during_last_batch)
+    with pytest.raises(run_views.RunViewError) as exc:
+        run_views.list_runs(tmp_path, limit=1, offset=1, snapshot=first["snapshot"])
+    assert exc.value.status == 409 and reads == ["older"]
+
+
+def test_reopen_active_result_refreshes_evidence_and_preserves_edits(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    root = use_home / "runs"
+    other = root / "recheck"
+    shutil.copytree(root / "metro-run", other)
+    try:
+        with _browser_session() as page:
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/?tab=runs", wait_until="domcontentloaded")
+            page.wait_for_selector("#runs-select:enabled")
+            page.select_option("#runs-select", other.name)
+            page.wait_for_selector("#ledger-chain .pill-green")
+            page.wait_for_selector("#pulse-comment:enabled")
+            page.fill("#pulse-comment", "Retest on Friday.")
+            (other / "ledger.head").write_text("{}")
+            page.locator('#run-results button[data-run="recheck"]').press("Enter")
+            page.wait_for_function("() => document.querySelector('#ledger-card').getAttribute('aria-busy') === 'false'")
+            assert page.locator("#ledger-chain .pill-red").count()
+            assert "Unverified" in page.locator("#runs-select option:checked").inner_text()
+            assert not page.locator(".record-copy, .ledger-hash, .ledger-jump").count()
+            assert page.evaluate("document.activeElement.id") == "ledger-title"
+            page.wait_for_selector("#pulse-comment:enabled")
+            assert page.input_value("#pulse-comment") == "Retest on Friday."
+    finally:
+        shutil.rmtree(other)
+
+
+def test_scan_conflict_clears_stale_actions_and_retries_same_folder(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    root = use_home / "runs"
+    older = [root / f"archive-{n}" for n in range(40)]
+    for folder in older:
+        folder.mkdir()
+        os.utime(folder, (1, 1))
+    try:
+        with _browser_session() as page:
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/?tab=runs", wait_until="domcontentloaded")
+            page.wait_for_function("() => document.querySelector('#runs-status').textContent.includes('44 of 44')")
+            page.select_option("#runs-select", "metro-run")
+            page.wait_for_selector("#ledger-chain .pill-green")
+            page.wait_for_selector("#pulse-comment:enabled")
+            page.fill("#pulse-comment", "Hold expansion.")
+
+            def conflict(route):
+                if route.request.post_data_json.get("offset"):
+                    (root / "archive-0" / "ledger.head").write_text("{}")
+                route.continue_()
+
+            page.route("**/api/runs/list", conflict)
+            page.locator("#btn-runs-refresh").press("Enter")
+            page.wait_for_selector("#btn-runs-refresh:enabled")
+            assert "incomplete" in page.inner_text("#runs-status")
+            assert page.is_disabled("#runs-select") and page.is_hidden("#run-directory")
+            assert page.is_disabled("#btn-pulse-copy") and not page.locator(".record-copy, .ledger-jump").count()
+            page.unroute("**/api/runs/list", conflict)
+            page.locator("#btn-runs-refresh").press("Enter")
+            page.wait_for_function("() => document.querySelector('#runs-status').textContent.includes('44 of 44')")
+            assert page.input_value("#runs-select") == "metro-run"
+            page.wait_for_selector("#pulse-comment:enabled")
+            assert page.input_value("#pulse-comment") == "Hold expansion."
+    finally:
+        for folder in older:
+            shutil.rmtree(folder)
+
+
+def test_active_result_drops_invalidated_ledger_only_account(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    folder = use_home / "runs" / "ledger-only"
+    _large_run(folder)
+    try:
+        with _browser_session() as page:
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/?tab=runs", wait_until="domcontentloaded")
+            page.wait_for_selector("#runs-select:enabled")
+            page.select_option("#runs-select", folder.name)
+            page.wait_for_selector("#ledger-blockers")
+            assert METRO in page.inner_text("#run-active")
+            head = folder / "ledger.head"
+            prior = head.read_bytes()
+            head.write_text("{}")
+            page.locator('#run-results button[data-run="ledger-only"]').press("Enter")
+            page.wait_for_selector("#ledger-chain .pill-red")
+            assert METRO not in page.inner_text("#run-active")
+            head.write_bytes(prior)
+            page.locator('#run-results button[data-run="ledger-only"]').press("Enter")
+            page.wait_for_selector("#ledger-blockers")
+            assert METRO in page.inner_text("#run-active")
+            assert page.is_disabled("#pulse-comment")
+    finally:
+        shutil.rmtree(folder)
+
+
+@pytest.mark.parametrize("owned", ["Webex", {"Duo": True}, [None], [" "], None])
+def test_pulse_refuses_malformed_ownership_without_catalog_fallback(tmp_path, owned):
+    folder = tmp_path / "pilot" / "baseline"
+    folder.mkdir(parents=True)
+    (folder / "owner.json").write_text(json.dumps({"account": METRO, "owned_products": owned}))
+    with pytest.raises(run_views.RunViewError, match="owned products"):
+        run_views.pulse_draft({"run": "pilot", "account": METRO}, tmp_path)
+
+
+def test_pulse_refuses_conflicting_account_baselines(tmp_path):
+    folder = tmp_path / "pilot" / "baseline"
+    folder.mkdir(parents=True)
+    for item in ("Webex", "Duo"):
+        (folder / f"{item}.json").write_text(json.dumps({"account": METRO, "owned_products": [item]}))
+    with pytest.raises(run_views.RunViewError, match="conflict"):
+        run_views.pulse_draft({"run": "pilot", "account": METRO}, tmp_path)
+
+
+def test_pulse_requires_run_account_evidence_for_catalog_fallback(tmp_path):
+    checks = tmp_path / "pilot" / "checks"
+    checks.mkdir(parents=True)
+    path = checks / "packet.json"
+    path.write_text(json.dumps({"account": METRO}))
+    draft = {
+        "run": "pilot", "account": METRO, "color": "Green", "category": "Adoption",
+        "product": "Duo", "comment": "Retest Friday.",
+    }
+    assert run_views.pulse_draft(draft, tmp_path)["ok"]
+    path.write_text(json.dumps({"account": INITECH}))
+    lost = run_views.pulse_draft(draft, tmp_path)
+    assert not lost["ok"] and not lost["text"] and "account" in " ".join(lost["errors"]).lower()
+    assert "options" not in run_views.pulse_draft({"run": "pilot", "account": METRO}, tmp_path)
+
+
+@contextmanager
+def _ready_pulse_page(server, home):
+    folder = home / "runs" / "copy-recheck"
+    shutil.copytree(home / "runs" / "metro-run", folder)
+    try:
+        with _browser_session() as page:
+            page.add_init_script("""window.writes = [];
+                Object.defineProperty(navigator, 'clipboard', {value: {
+                    writeText: async text => window.writes.push(text)
+                }});""")
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/?tab=runs", wait_until="domcontentloaded")
+            page.wait_for_selector("#runs-select:enabled")
+            page.select_option("#runs-select", folder.name)
+            page.wait_for_selector("#pulse-comment:enabled")
+            page.check('input[name="pulse-color"][value="Yellow"]')
+            page.select_option("#pulse-category", "Adoption")
+            page.select_option("#pulse-product", index=1)
+            page.fill("#pulse-comment", "Hold clinic expansion.")
+            page.wait_for_selector("#btn-pulse-copy:enabled")
+            yield page, folder
+    finally:
+        shutil.rmtree(folder)
+
+
+@pytest.mark.parametrize("change", ["removed", "fallback", "lost", "network"])
+def test_pulse_copy_rechecks_current_evidence_and_recovers(server, use_home, change):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, folder):
+        path = next((folder / "baseline").glob("*.json"))
+        baseline = json.loads(path.read_text())
+        chosen = page.input_value("#pulse-product")
+        if change == "network":
+            page.route("**/api/pulse/draft", lambda route: route.abort(), times=1)
+        elif change == "lost":
+            for parent in ("baseline", "checks"):
+                for item in (folder / parent).glob("*.json"):
+                    item.unlink()
+        else:
+            baseline["owned_products"] = [] if change == "fallback" else ["Duo" if chosen != "Duo" else "Webex Calling"]
+            path.write_text(json.dumps(baseline))
+        page.locator("#btn-pulse-copy").press("Enter")
+        page.wait_for_function("() => window.writes.length || document.querySelector('#pulse-errors').textContent")
+        assert page.evaluate("window.writes") == []
+        assert page.is_disabled("#btn-pulse-copy") and page.is_hidden("#pulse-preview")
+        assert page.input_value("#pulse-comment") == "Hold clinic expansion."
+        if change in ("fallback", "removed"):
+            assert page.input_value("#pulse-product") == ""
+            assert page.is_visible("#pulse-product-note") == (change == "fallback")
+            page.select_option("#pulse-product", index=1)
+        else:
+            if change == "lost":
+                path.write_text(json.dumps(baseline))
+            page.locator("#pulse-recheck").press("Enter")
+        page.wait_for_selector("#btn-pulse-copy:enabled")
+        preview = page.inner_text("#pulse-preview")
+        page.locator("#btn-pulse-copy").press("Enter")
+        page.wait_for_function("() => window.writes.length === 1")
+        assert page.evaluate("window.writes") == [preview]
+
+
+def test_pulse_copy_ignores_late_reply_after_account_switch(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, _folder):
+        held = []
+
+        def hold(route):
+            held.append((route, route.fetch()))
+
+        page.route("**/api/pulse/draft", hold, times=1)
+        page.locator("#btn-pulse-copy").press("Enter")
+        page.wait_for_function("() => window.writes.length || document.querySelector('#btn-pulse-copy').disabled")
+        assert not page.evaluate("window.writes")
+        page.select_option("#runs-select", "initech-run")
+        page.wait_for_selector("#pulse-comment:enabled")
+        route, reply = held.pop()
+        with page.expect_response(lambda res: res.url.endswith("/api/pulse/draft")):
+            route.fulfill(response=reply)
+        page.wait_for_function("() => document.querySelector('#pulse-account').value.includes('INITECH')")
+        assert page.input_value("#pulse-comment") == "" and not page.evaluate("window.writes")
+        page.select_option("#runs-select", "copy-recheck")
+        page.wait_for_selector("#btn-pulse-copy:enabled")
+        assert page.input_value("#pulse-comment") == "Hold clinic expansion."
+
+
+def test_pulse_clear_copy_feedback_on_edit(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, _folder):
+        page.locator("#btn-pulse-copy").press("Enter")
+        page.wait_for_function("() => document.querySelector('#btn-pulse-copy').textContent === 'Copied'")
+        page.fill("#pulse-comment", "Retest after the queue update.")
+        assert page.inner_text("#btn-pulse-copy") == "Copy Pulse Text"
+        assert len(page.evaluate("window.writes")) == 1
+
+
+def test_pulse_recheck_keyboard_focus_and_feedback(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, _folder):
+        page.route("**/api/pulse/draft", lambda route: route.abort(), times=1)
+        page.locator("#btn-pulse-copy").press("Enter")
+        page.wait_for_selector("#pulse-recheck")
+        assert page.evaluate("document.activeElement.id") == "pulse-recheck"
+        assert "stopped running" not in page.inner_text("#pulse-errors")
+        page.keyboard.press("Enter")
+        page.wait_for_selector("#btn-pulse-copy:enabled")
+        assert page.evaluate("document.activeElement.id") == "btn-pulse-copy"
+        assert not page.evaluate("window.writes")
+        page.keyboard.press("Enter")
+        page.wait_for_function("() => window.writes.length === 1")
+        assert page.evaluate("document.activeElement.id") == "btn-pulse-copy"
+
+
+def test_pulse_changed_products_do_not_steal_focus_during_copy(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, folder):
+        baseline = next((folder / "baseline").glob("*.json"))
+        baseline.write_text(json.dumps({"account": METRO, "owned_products": []}))
+        held = []
+
+        def hold(route):
+            held.append(route)
+
+        page.route("**/api/pulse/draft", hold, times=1)
+        with page.expect_request("**/api/pulse/draft"):
+            page.locator("#btn-pulse-copy").press("Enter")
+        page.locator("#pulse-comment").focus()
+        held.pop().continue_()
+        page.wait_for_function("() => document.querySelector('#pulse-errors').textContent.includes('changed')")
+        assert page.evaluate("document.activeElement.id") == "pulse-comment"
+        assert not page.evaluate("window.writes")
+
+
+def test_pulse_options_refuse_cross_account_reply_and_recover(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, _folder):
+        wrong = run_views.pulse_draft({"run": "metro-run", "account": METRO})
+        page.route("**/api/pulse/draft", lambda route: route.fulfill(json=wrong), times=1)
+        page.select_option("#runs-select", "initech-run")
+        page.wait_for_function("""() => !document.querySelector('#pulse-comment').disabled ||
+            !document.querySelector('#pulse-recheck').hidden""")
+        assert page.is_disabled("#pulse-comment") and page.is_visible("#pulse-recheck")
+        assert "different run or account" in page.inner_text("#pulse-disabled-note")
+        page.locator("#pulse-recheck").press("Enter")
+        page.wait_for_selector("#pulse-comment:enabled")
+        assert page.input_value("#pulse-account") == INITECH
+        assert page.input_value("#pulse-comment") == ""
+        assert page.is_disabled("#btn-pulse-copy")
+
+
+def test_pulse_restart_preserves_review_and_stops_retrying(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, folder):
+        port = server.server_address[1]
+        server.shutdown()
+        server.server_close()
+        replacement = local_app.create_app_server(port=port, idle_seconds=0, fallback_ports=False)
+        thread = threading.Thread(target=replacement.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with page.expect_response("**/api/pulse/draft") as response:
+                page.locator("#btn-pulse-copy").press("Enter")
+            assert response.value.status == 403
+            page.wait_for_function("""() => document.querySelector('#pulse-recheck').hidden === false ||
+                document.querySelector('#pulse-comment').disabled""")
+            assert page.is_hidden("#pulse-recheck") and page.is_disabled("#btn-pulse-copy")
+            assert page.is_hidden("#pulse-preview") and page.is_disabled("#pulse-comment")
+            assert "before reloading" in page.inner_text("#pulse-disabled-note")
+            assert page.evaluate("document.activeElement.id") == "pulse-review-toggle"
+            page.keyboard.press("Enter")
+            page.wait_for_selector("#pulse-review-fields")
+            assert folder.name in page.inner_text("#pulse-review-fields")
+            assert "Hold clinic expansion." in page.inner_text("#pulse-review-fields")
+            assert not page.evaluate("window.writes")
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_selector("#runs-select:enabled")
+            assert page.is_hidden("#pulse-review")
+            assert "Hold clinic expansion." not in page.inner_text("#pulse-card")
+        finally:
+            replacement.shutdown()
+            replacement.server_close()
+            thread.join(5)
+
+
+def test_pulse_offline_review_keeps_drafts_separate_and_private(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, folder):
+        page.select_option("#runs-select", "initech-run")
+        page.wait_for_selector("#pulse-comment:enabled")
+        second = "<strong>Queue changes</strong> " + "x" * 190
+        page.fill("#pulse-comment", second)
+        page.wait_for_function("() => document.querySelector('#pulse-errors').textContent.length > 0")
+        page.route("**/api/runs/list", lambda route: route.abort(), times=1)
+        page.locator("#btn-runs-refresh").press("Enter")
+        page.wait_for_selector("#btn-runs-refresh:enabled")
+        assert page.is_disabled("#pulse-comment")
+        assert "Pulse Studio" in page.inner_text("#runs-status")
+        assert page.locator("#pulse-review-toggle").count() == 1
+        assert "2" in page.inner_text("#pulse-review-toggle")
+        assert page.inner_text("#pulse-review-fields") == ""
+        requests = []
+        page.on("request", lambda req: requests.append(req.url) if "/api/pulse/" in req.url else None)
+        page.locator("#pulse-review-toggle").press("Enter")
+        page.wait_for_selector("#pulse-review-fields")
+        assert "Unverified" in page.inner_text("#pulse-review")
+        assert page.locator("#pulse-review-select option").count() == 2
+        fields = page.locator("#pulse-review-fields")
+        page.select_option("#pulse-review-select", index=0)
+        assert all(s in fields.inner_text() for s in (str(folder.parent), folder.name, METRO, "Yellow", "Adoption", "Hold clinic"))
+        assert INITECH not in fields.inner_text() and "Queue changes" not in fields.inner_text()
+        page.select_option("#pulse-review-select", index=1)
+        assert INITECH in fields.inner_text() and second in fields.inner_text()
+        assert METRO not in fields.inner_text() and "Hold clinic" not in fields.inner_text()
+        assert not page.locator("#pulse-review-fields strong").count()
+        assert not page.is_enabled("#btn-pulse-copy") and page.is_hidden("#pulse-preview")
+        for width in (390, 720, 1440):
+            page.set_viewport_size({"width": width, "height": 850})
+            assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        page.locator("#pulse-review-select").press("Escape")
+        assert page.evaluate("document.activeElement.id") == "pulse-review-toggle"
+        assert fields.text_content() == "" and not page.locator("#pulse-review-select option").count()
+        assert not requests and not page.evaluate("window.writes")
+        storage = page.evaluate("JSON.stringify([localStorage, sessionStorage])")
+        assert "Hold clinic" not in storage and "Queue changes" not in storage
+        page.locator("#btn-runs-refresh").press("Enter")
+        page.wait_for_selector("#pulse-comment:enabled")
+        assert page.input_value("#pulse-comment") == second
+        page.locator("#pulse-discard").press("Enter")
+        assert "1" in page.inner_text("#pulse-review-toggle")
+        page.select_option("#runs-select", folder.name)
+        page.wait_for_selector("#btn-pulse-copy:enabled")
+        page.locator("#pulse-discard").press("Enter")
+        assert page.is_hidden("#pulse-review")
+
+
+def test_expired_folder_refresh_does_not_offer_stale_pulse_validation(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, _folder):
+        page.route("**/api/runs/list", lambda route: route.fulfill(status=403, json={"message": "Forbidden"}), times=1)
+        page.locator("#btn-runs-refresh").press("Enter")
+        page.wait_for_selector("#btn-runs-refresh:enabled")
+        assert "before reloading" in page.inner_text("#runs-status")
+        assert page.is_disabled("#btn-pulse-copy") and page.is_visible("#pulse-review-toggle")
+        assert page.is_hidden("#pulse-recheck")
+        assert not page.evaluate("window.writes")
+
+
+def test_review_isolates_actions_and_resumes_exact_draft(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, folder):
+        chosen = page.input_value("#pulse-product")
+        page.select_option("#runs-select", "initech-run")
+        page.wait_for_selector("#pulse-comment:enabled")
+        page.check('input[name="pulse-color"][value="Green"]')
+        page.select_option("#pulse-category", "Adoption")
+        page.select_option("#pulse-product", index=1)
+        page.fill("#pulse-comment", "Keep this handoff separate.")
+        page.wait_for_selector("#btn-pulse-copy:enabled")
+        page.locator("#pulse-review-toggle").press("Enter")
+        page.select_option("#pulse-review-select", index=0)
+        assert METRO in page.inner_text("#pulse-review-fields")
+        assert page.input_value("#runs-select") == "initech-run"
+        assert page.is_hidden("#btn-pulse-copy") and page.is_hidden("#pulse-discard")
+        assert page.is_hidden("#pulse-comment") and page.is_hidden("#pulse-preview")
+        page.locator("#pulse-review-select").press("Escape")
+        assert page.input_value("#pulse-comment") == "Keep this handoff separate."
+        assert page.is_enabled("#btn-pulse-copy")
+        path = next((folder / "baseline").glob("*.json"))
+        replacement = "Duo" if chosen != "Duo" else "Webex Calling"
+        path.write_text(json.dumps({"account": METRO, "owned_products": [replacement]}))
+        page.locator("#pulse-review-toggle").press("Enter")
+        page.select_option("#pulse-review-select", index=0)
+        page.locator("#pulse-resume").press("Enter")
+        page.wait_for_selector("#pulse-comment:enabled")
+        assert page.input_value("#runs-select") == folder.name
+        assert page.input_value("#pulse-account") == METRO
+        assert page.input_value("#pulse-comment") == "Hold clinic expansion."
+        assert page.evaluate("document.activeElement.id") == "pulse-account"
+        assert page.input_value("#pulse-product") == "" and page.is_disabled("#btn-pulse-copy")
+        page.select_option("#pulse-product", replacement)
+        page.wait_for_selector("#btn-pulse-copy:enabled")
+        assert not page.evaluate("window.writes")
+        page.locator("#btn-pulse-copy").press("Enter")
+        page.wait_for_function("() => window.writes.length === 1")
+        assert METRO in page.evaluate("window.writes[0]") and INITECH not in page.evaluate("window.writes[0]")
+        page.select_option("#runs-select", "initech-run")
+        page.wait_for_selector("#pulse-comment:enabled")
+        assert page.input_value("#pulse-comment") == "Keep this handoff separate."
+
+
+def test_review_cancels_pending_copy_even_after_escape(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, _folder):
+        held = []
+
+        def hold(route):
+            held.append(route)
+
+        page.route("**/api/pulse/draft", hold)
+        with page.expect_request("**/api/pulse/draft"):
+            page.locator("#btn-pulse-copy").press("Enter")
+        page.locator("#pulse-review-toggle").press("Enter")
+        page.wait_for_selector("#pulse-review-fields")
+        page.locator("#pulse-review-select").press("Escape")
+        held[0].continue_()
+        page.wait_for_selector("#btn-pulse-copy:enabled")
+        assert not page.evaluate("window.writes")
+        assert page.inner_text("#btn-pulse-copy") == "Copy Pulse Text"
+
+
+def test_review_never_resumes_same_named_folder_under_different_root(server, use_home, monkeypatch, tmp_path):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, folder):
+        shutil.copytree(folder, tmp_path / "runs" / folder.name)
+        monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(tmp_path))
+        page.locator("#btn-runs-refresh").press("Enter")
+        page.wait_for_function("() => document.querySelector('#runs-status').textContent.includes('1 of 1')")
+        page.wait_for_selector("#pulse-comment:enabled")
+        assert page.input_value("#pulse-comment") == ""
+        page.locator("#pulse-review-toggle").press("Enter")
+        page.wait_for_selector("#pulse-review-fields")
+        assert page.locator("#pulse-resume").count() == 1
+        assert page.is_disabled("#pulse-resume")
+        assert "original" in page.inner_text("#pulse-review-note").lower()
+        assert str(folder.parent) in page.inner_text("#pulse-review-fields")
+        page.locator("#pulse-review-select").press("Escape")
+        assert not page.evaluate("window.writes") and page.input_value("#pulse-comment") == ""
+
+
+def test_open_review_survives_late_options_for_another_run(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, folder):
+        held = []
+        page.route("**/api/pulse/draft", lambda route: held.append(route), times=1)
+        with page.expect_request("**/api/pulse/draft"):
+            page.select_option("#runs-select", "initech-run")
+        page.locator("#pulse-review-toggle").press("Enter")
+        page.wait_for_selector("#pulse-review-fields")
+        page.locator("#pulse-review-select").focus()
+        held.pop().continue_()
+        page.wait_for_function("() => !document.querySelector('#pulse-comment').disabled")
+        assert page.is_visible("#pulse-review-fields")
+        assert folder.name in page.inner_text("#pulse-review-fields")
+        assert page.evaluate("document.activeElement.id") == "pulse-review-select"
+        assert page.is_hidden("#pulse-comment") and not page.evaluate("window.writes")
+        page.locator("#pulse-resume").press("Enter")
+        page.wait_for_selector("#btn-pulse-copy:enabled")
+        assert page.input_value("#runs-select") == folder.name
+        assert page.input_value("#pulse-comment") == "Hold clinic expansion."
+
+
+@pytest.mark.parametrize("change", ["account", "folder", "network"])
+def test_open_review_survives_incomplete_or_changed_scan(server, use_home, change):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, folder):
+        page.select_option("#runs-select", "initech-run")
+        page.wait_for_selector("#pulse-comment:enabled")
+        page.fill("#pulse-comment", "Check pilot staffing.")
+        page.locator("#pulse-review-toggle").press("Enter")
+        page.select_option("#pulse-review-select", index=0)
+        original = page.inner_text("#pulse-review-fields")
+        assert folder.name in original and "Hold clinic expansion." in original
+        held = []
+        page.route("**/api/runs/list", lambda route: held.append(route), times=1)
+        with page.expect_request("**/api/runs/list"):
+            page.locator("#btn-runs-refresh").press("Enter")
+        assert page.is_visible("#pulse-review-fields")
+        assert page.is_disabled("#pulse-resume")
+        assert "scan" in page.inner_text("#pulse-review-note").lower()
+        page.locator("#pulse-review-select").focus()
+        route = held.pop()
+        if change == "network":
+            route.abort()
+        else:
+            data = route.fetch().json()
+            if change == "account":
+                next(row for row in data["runs"] if row["name"] == folder.name)["accounts"] = [INITECH]
+            else:
+                data["runs"] = [row for row in data["runs"] if row["name"] != folder.name]
+                data["total"] = len(data["runs"])
+            route.fulfill(json=data)
+        page.wait_for_selector("#btn-runs-refresh:enabled")
+        assert page.inner_text("#pulse-review-fields") == original
+        assert page.evaluate("document.activeElement.id") == "pulse-review-select"
+        assert page.is_disabled("#pulse-resume") and page.is_hidden("#pulse-discard")
+        page.locator("#btn-runs-refresh").press("Enter")
+        page.wait_for_selector("#pulse-resume:enabled")
+        assert page.inner_text("#pulse-review-fields") == original
+        page.locator("#pulse-resume").press("Enter")
+        page.wait_for_selector("#btn-pulse-copy:enabled")
+        assert page.input_value("#runs-select") == folder.name
+        assert page.input_value("#pulse-account") == METRO
+        assert page.input_value("#pulse-comment") == "Hold clinic expansion."
+        assert not page.evaluate("window.writes")
+
+
+@pytest.mark.parametrize("change", ["expired", "product"])
+def test_open_review_keeps_focus_and_reflects_late_validation(server, use_home, change):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, folder):
+        baseline = next((folder / "baseline").glob("*.json"))
+        baseline.write_text(json.dumps({"account": METRO, "owned_products": []}))
+        held = []
+        page.route("**/api/pulse/draft", lambda route: held.append(route), times=1)
+        with page.expect_request("**/api/pulse/draft"):
+            page.locator("#btn-pulse-copy").press("Enter")
+        page.locator("#pulse-review-toggle").press("Enter")
+        page.wait_for_selector("#pulse-resume:enabled")
+        page.locator("#pulse-resume").focus()
+        assert page.evaluate("document.activeElement.id") == "pulse-resume"
+        if change == "expired":
+            held.pop().fulfill(status=403, json={"message": "Forbidden"})
+            page.wait_for_function("() => document.querySelector('#pulse-comment').disabled")
+            assert page.is_visible("#pulse-review-fields")
+            assert page.is_disabled("#pulse-resume")
+            assert "expired" in page.inner_text("#pulse-review-note").lower()
+            assert page.evaluate("document.activeElement.id") == "pulse-review-select"
+        else:
+            held.pop().continue_()
+            page.wait_for_function("() => document.querySelector('#pulse-errors').textContent.includes('changed')")
+            assert "Choose again" in page.inner_text("#pulse-review-fields")
+            assert "Products changed" in page.inner_text("#pulse-review-note")
+            assert page.evaluate("document.activeElement.id") == "pulse-resume"
+        assert "Hold clinic expansion." in page.inner_text("#pulse-review-fields")
+        assert page.is_hidden("#btn-pulse-copy") and not page.evaluate("window.writes")
+        page.keyboard.press("Escape")
+        assert page.evaluate("document.activeElement.id") == "pulse-review-toggle"
+        assert page.is_disabled("#btn-pulse-copy")
+
+
+def test_open_review_does_not_restore_a_revoked_product_if_it_returns(server, use_home):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, folder):
+        baseline = next((folder / "baseline").glob("*.json"))
+        original = baseline.read_text()
+        chosen = page.input_value("#pulse-product")
+        page.locator("#pulse-review-toggle").press("Enter")
+        page.wait_for_selector("#pulse-review-fields")
+        baseline.write_text(json.dumps({"account": METRO, "owned_products": []}))
+        page.locator("#btn-runs-refresh").press("Enter")
+        page.wait_for_function("() => document.querySelector('#pulse-draft-state').textContent.includes('Products changed')")
+        assert "Choose again" in page.inner_text("#pulse-review-fields")
+        baseline.write_text(original)
+        page.locator("#pulse-resume").press("Enter")
+        page.wait_for_selector("#pulse-comment:enabled")
+        assert page.input_value("#pulse-product") == "" and page.is_disabled("#btn-pulse-copy")
+        page.select_option("#pulse-product", chosen)
+        page.wait_for_selector("#btn-pulse-copy:enabled")
+        page.locator("#pulse-review-toggle").press("Enter")
+        page.wait_for_selector("#pulse-review-fields")
+        assert chosen in page.inner_text("#pulse-review-fields")
+        page.select_option("#runs-select", "initech-run")
+        page.wait_for_selector("#pulse-comment:enabled")
+        assert page.is_hidden("#pulse-review-fields")
+        assert page.locator("#pulse-review-fields").text_content() == ""
+        assert not page.evaluate("window.writes")
+
+
+@pytest.mark.parametrize("action", ["leave", "roundtrip", "hidden", "hidden_then_visible", "blur"])
+def test_pulse_pending_copy_is_cancelled_when_leaving_the_panel(server, use_home, action):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    with _ready_pulse_page(server, use_home) as (page, folder):
+        preview = page.inner_text("#pulse-preview")
+        held = []
+        page.route("**/api/pulse/draft", lambda route: held.append(route), times=1)
+        with page.expect_request("**/api/pulse/draft"):
+            page.locator("#btn-pulse-copy").press("Enter")
+        if action in ("leave", "roundtrip"):
+            page.locator('[data-tab="draft"]').click()
+            assert page.is_hidden("#btn-pulse-copy")
+            if action == "roundtrip":
+                page.locator('[data-tab="runs"]').click()
+        elif action == "blur":
+            page.evaluate("window.dispatchEvent(new Event('blur'))")
+        else:
+            page.evaluate("""() => {
+                Object.defineProperty(document, 'hidden', {configurable: true, value: true});
+                document.dispatchEvent(new Event('visibilitychange'));
+            }""")
+            if action == "hidden_then_visible":
+                page.evaluate("() => { delete document.hidden; document.dispatchEvent(new Event('visibilitychange')); }")
+        if action == "roundtrip":
+            page.evaluate("document.activeElement.blur()")
+        focus = page.evaluate("document.activeElement.id")
+        held.pop().continue_()
+        page.wait_for_function("() => !document.querySelector('#btn-pulse-copy').disabled")
+        assert page.evaluate("window.writes") == []
+        assert page.evaluate("document.activeElement.id") == focus
+        if action == "leave":
+            page.locator('[data-tab="runs"]').click()
+        elif action == "hidden":
+            page.evaluate("() => { delete document.hidden; document.dispatchEvent(new Event('visibilitychange')); }")
+        assert page.input_value("#runs-select") == folder.name
+        assert page.input_value("#pulse-comment") == "Hold clinic expansion."
+        assert page.inner_text("#pulse-preview") == preview
+        assert "Copy canceled" in page.inner_text("#pulse-errors")
+        assert page.inner_text("#btn-pulse-copy") == "Copy Pulse Text"
+        page.locator("#btn-pulse-copy").press("Enter")
+        page.wait_for_function("() => window.writes.length === 1")
+        assert page.evaluate("window.writes") == [preview]
+        assert page.inner_text("#pulse-errors") == ""
+
+
+def test_reconcile_disconnect_only_prepares_lookup(server, use_home, tmp_path):
+    pytest.importorskip("playwright.sync_api")
+    _chrome_or_skip()
+    run = tmp_path / "runs" / "disconnect"
+    shutil.copytree(use_home / "runs" / "metro-run", run)
+    entries = kit.read_ledger(run)
+    end = next(e for e in entries if e.get("kind") == "plan" and e.get("to") == "sent_unconfirmed")
+    ledger = run / "ledger.jsonl"
+    ledger.write_text("\n".join(ledger.read_text().splitlines()[:end["n"]]) + "\n")
+    kit.write_json(run / "ledger.head", {"entries": end["n"], "hash": end["hash"]})
+    before = ledger.read_bytes()
+    with pytest.MonkeyPatch.context() as patch, _browser_session() as page:
+        patch.setenv("CS_CONSOLE_MCP_HOME", str(tmp_path))
+        page.goto(f"http://127.0.0.1:{server.server_address[1]}/?tab=runs")
+        page.wait_for_selector("#runs-select:enabled")
+        page.select_option("#runs-select", "disconnect")
+        page.get_by_role("button", name="Reconcile disconnect").click()
+        page.get_by_role("button", name="Copy read-only lookup").wait_for()
+        assert "Read-only lookup" in page.inner_text("#ledger-timeline")
+        assert ledger.read_bytes() == before

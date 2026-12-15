@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "consoleiq-cli": {
+      "command": "uv",
+      "args": ["run", "--project", "${workspaceFolder}", "python", "-m", "csconsole_myagent.mcp_server"]
+    },
+    "consoleiq-doctor": {
+      "command": "python3",
+      "args": ["${workspaceFolder}/scripts/teammate_tools.py", "consoleiq-doctor"]
+    },
+    "consoleiq-simulate": {
+      "command": "python3",
+      "args": ["${workspaceFolder}/scripts/teammate_tools.py", "consoleiq-simulate"]
+    },
+    "consoleiq-brief": {
+      "command": "python3",
+      "args": ["${workspaceFolder}/scripts/teammate_tools.py", "consoleiq-brief"]
+    },
+    "playwright-browser": {
+      "command": "python3",
+      "args": ["${workspaceFolder}/scripts/browser_profile.py"]
+    }
+  }
+}

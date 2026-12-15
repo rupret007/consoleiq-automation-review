@@ -1,0 +1,928 @@
+"""Offline mock of the Customer Success Assistant (CSA) for ConsoleIQ tests, soaks, and drills.
+
+The mock speaks the message formats the real-run kit sends and that were verified on the sandbox:
+
+* ``Create an Action Plan for BU "X" with these exact fields:`` then ``- Label: value`` lines
+* ``Add an Action Item to Action Plan ID <id>:`` then ``Name:``/``Due Date:``/``Owner:``/``Status:``
+* ``Create an Adoption Barrier for BU "X" with these exact fields:``
+* ``Please update Adoption Barrier [ID: <id>]: Status: Resolved[, Description: ...]``
+* ``Please update Action Plan [ID: <id>]: Status: Closed – Cancelled, Closed Reason: ..., Description: ...``
+* ``Please create/update Customer Pulse for Account X[ (ID: ...)]: Color: ..., Category: ..., Product: ..., Comment: ...``
+* read-only lookups starting ``Read-only``, paged 50 rows at a time (``more`` shows the next page)
+
+Each write is multi-turn: the command gets a validation question or a preview ending in the same
+cue the kit expects, and only ``yes``/``confirm`` applies it and returns an 18-character record ID.
+Faults can be queued to rehearse the kit's stop paths (blank reply, timeout, duplicate warning,
+label drift, a preview that differs from the prompt, a confirmation with no record link).
+
+Standard library only. The HTTP server binds to loopback; nothing here reaches a real system.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import re
+import string
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Self
+from urllib import error as urlerror
+from urllib import parse as urlparse
+from urllib import request as urlrequest
+
+PAGE_SIZE = 50
+MAX_BODY = 256 * 1024
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+RECORD_URL = "https://csconsole.example.com/lightning/r/{obj}/{rid}/view"
+
+PREVIEW_CUES = {
+    "plan": "Reply 'yes' to create it",
+    "item": "Reply confirm to add it",
+    "barrier": "Reply confirm to create it",
+    "pulse": "Reply confirm to apply",
+    "resolve": "Reply confirm to apply",
+    "close": "Reply confirm to apply",
+}
+RECORD_SHAPES = {
+    "plan": ("aGte", "C360_CS_Task__c"),
+    "barrier": ("aGte", "C360_CS_Task__c"),
+    "item": ("aICe", "C360_CS_Action_Item__c"),
+    "pulse": ("aHle", "C360_Customer_Pulse__c"),
+}
+ID_LABELS = {"plan": "Action Plan ID", "barrier": "Adoption Barrier ID", "item": "Action Item ID", "pulse": "Customer Pulse ID"}
+
+PLAN_STATUSES = ("New Request", "On Track", "On Hold", "Completed - Successful", "Closed \u2013 Cancelled")
+PLAN_CREATE_STATUSES = ("New Request", "On Track", "On Hold")
+PLAN_PRIORITIES = ("High", "Medium", "Low")
+PLAN_ACTION_TYPES = (
+    "De-Risk",
+    "Onboard",
+    "Adoption",
+    "Red Alert",
+    "Technical Adoption Plan",
+    "Technical Enablement Plan",
+)
+PLAN_ACTION_SUB_TYPES = ("Software", "Services")
+PLAN_CLOSED_REASONS = ("Opened in Error", "Duplicate", "Contract Change for Existing Customer", "Deprioritized")
+MAX_ITEMS_PER_PLAN = 5
+ITEM_ADD_STATUS = "Not Started"
+BARRIER_SEVERITIES = ("High", "Medium", "Low")
+AHA_JIRA_REQUIRED_REASONS = ("Pending Known Product Bug Resolution",)
+BARRIER_NEXT_STEP_BY_REASON = {
+    "Adoption Guidance Needed": "CS Action",
+    "Customer's Infrastructure Not Ready": "CS Action",
+    "Customer Strategy Mis-Alignment": "CS Action",
+    "Future Intent to Adopt": "CS Action",
+    "Licensing or Smart Account Support Enablement Needed": "CS Action",
+    "Migration/Upgrade Assistance Needed": "CS Action",
+    "Customer Expectation Misalignment": "Sales Action",
+    "Hold Request from Account Team": "Sales Action",
+    "Insufficient Partner Engagement": "Sales Action",
+    "Lack of services needed/ Lack of Customer Resources": "Sales Action",
+    "No Value Fit": "Sales Action",
+    "Product/Service Seeded": "Sales Action",
+    "Customer is Unresponsive": "CS Action",
+    "Lack of Valid Customer Contact": "CS Action",
+    "Sales CX Alignment Required": "Sales Action",
+    "Data Privacy Concerns": "BE Action",
+    "Documentation Not Found or Insufficient": "BE Action",
+    "Does Not Meet Customer Policies (Not Fed-Ramped or other certification)": "BE Action",
+    "Feature too Complex to deploy": "BE Action",
+    "New Feature Enhancement Request": "BE Action",
+    "Pending Known Product Bug Resolution": "BE Action",
+    "TAC Support Case Needed Or Pending TAC Case": "TAC Action",
+    "Inaccurate Eligibility": "CX Action",
+    "Internal Use Case Exit Criteria Issue": "CX Action",
+    "Internal Use Case Telemetry Issue": "CX Action",
+}
+MAX_BARRIER_DESCRIPTION = 1500
+PULSE_COLORS = {
+    "green": "Green",
+    "yellow": "Yellow",
+    "red": "Red",
+    "gray": "Gray",
+    "good (green)": "Green",
+    "average (yellow)": "Yellow",
+    "poor (red)": "Red",
+}
+MAX_PULSE_COMMENT = 255
+MAX_RESOLVE_DESCRIPTION = 255
+FAULTS = frozenset({"disconnect", "mismatch", "blank_reply", "timeout", "duplicate", "label_drift", "preview_mismatch", "no_record_link"})
+
+_FIELD_LINE = re.compile(r"^- ([^:]+): (.*)$")
+_PLAN_HEAD = re.compile(r'^Create an Action Plan for BU "([^"]+)" with these exact fields:$')
+_BARRIER_HEAD = re.compile(r'^Create an Adoption Barrier for BU "([^"]+)" with these exact fields:$')
+_ITEM_HEAD = re.compile(r"^Add an Action Item to Action Plan ID ([A-Za-z0-9]{15}(?:[A-Za-z0-9]{3})?):$")
+_RESOLVE = re.compile(
+    r"^Please update Adoption Barrier \[ID: ([A-Za-z0-9]{15}(?:[A-Za-z0-9]{3})?)\]: Status: ([^,]+?)(?:, Description: (.+))?$"
+)
+_CLOSE_PLAN = re.compile(
+    r"^Please update Action Plan \[ID: ([A-Za-z0-9]{15}(?:[A-Za-z0-9]{3})?)\]: Status: (.+?), "
+    r"Closed Reason: (.+?), Description: (.+)$"
+)
+_PULSE = re.compile(
+    r"^Please create/update Customer Pulse for Account (.+?)(?: \(ID: [^)]{1,64}\))?: "
+    r"Color: (.+?), Category: (.*?), Product: (.+?), Comment: (.+)$"
+)
+_LOOKUP_BU = re.compile(r'(?:for|For) BU "([^"]+)"')
+_LOOKUP_PLAN_NAME = re.compile(r'find the Action Plan named "([^"]+)"')
+_CONFIRM_WORDS = frozenset({"yes", "y", "confirm", "confirmed", "yes please"})
+_CANCEL_WORDS = frozenset({"no", "cancel", "stop"})
+_MORE_WORDS = frozenset({"more", "show more", "next", "next page"})
+
+
+class SimulatedTimeout(TimeoutError):
+    """Raised in-process for a queued ``timeout`` fault (the HTTP server delays instead)."""
+
+
+@dataclass
+class _Session:
+    pending: dict[str, Any] | None = None
+    items: deque = field(default_factory=deque)
+    plan_id: str = ""
+    plan_name: str = ""
+    lookup: dict[str, Any] | None = None
+
+
+def _norm(text: str) -> str:
+    return " ".join(str(text or "").split())
+
+
+def _fields(lines: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw in lines:
+        found = _FIELD_LINE.match(raw.strip())
+        if found:
+            out.setdefault(found.group(1).strip(), found.group(2).strip())
+    return out
+
+
+def _is_date(value: str) -> bool:
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _question(problems: list[str]) -> str:
+    body = "\n".join(f"- {p}" for p in problems)
+    return f"I need a few corrections before I can prepare this:\n{body}\nPlease send the corrected request."
+
+
+class CSAMockAssistant:
+    """In-process CSA state machine. Thread-safe; one record store shared by every session."""
+
+    def __init__(self, seed: int = 1226, *, inject_disconnect: bool = False,
+                 inject_mismatch: bool = False, inject_duplicate: bool = False) -> None:
+        self._rng = random.Random(seed)
+        self._lock = threading.RLock()
+        self._sessions: dict[str, _Session] = {}
+        self._records: dict[str, dict[str, Any]] = {}
+        self._order: list[str] = []
+        self._owned: dict[str, list[str]] = {}
+        self._faults: deque[str] = deque()
+        self.sends = 0
+        for fault, enabled in (("disconnect", inject_disconnect), ("mismatch", inject_mismatch),
+                               ("duplicate", inject_duplicate)):
+            if enabled:
+                self.inject(fault)
+
+    # -- store -------------------------------------------------------------------------------
+
+    def _new_id(self, kind: str) -> str:
+        prefix, _ = RECORD_SHAPES[kind]
+        alphabet = string.ascii_letters + string.digits
+        while True:
+            rid = prefix + "SIM" + "".join(self._rng.choice(alphabet) for _ in range(11))
+            if rid not in self._records:
+                return rid
+
+    def _store(self, kind: str, account: str, **fields: Any) -> str:
+        rid = self._new_id(kind)
+        self._records[rid] = {"id": rid, "kind": kind, "account": account, **fields}
+        self._order.append(rid)
+        return rid
+
+    def seed_record(self, kind: str, account: str, **fields: Any) -> str:
+        if kind not in RECORD_SHAPES:
+            raise ValueError(f"unknown record kind {kind!r}")
+        with self._lock:
+            return self._store(kind, account, **fields)
+
+    def seed_owned_products(self, account: str, products: list[str]) -> None:
+        with self._lock:
+            self._owned[account] = list(dict.fromkeys(p for p in products if p.strip()))
+
+    def record(self, record_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            found = self._lookup_id(record_id)
+            return dict(found) if found else None
+
+    def records_for(self, account: str, kind: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(self._records[r]) for r in self._order if self._records[r]["kind"] == kind and self._records[r]["account"] == account]
+
+    def _lookup_id(self, record_id: str) -> dict[str, Any] | None:
+        rid = str(record_id or "")
+        if rid in self._records:
+            return self._records[rid]
+        return next((r for k, r in self._records.items() if k[:15] == rid[:15]), None) if len(rid) >= 15 else None
+
+    def inject(self, fault: str) -> None:
+        if fault not in FAULTS:
+            raise ValueError(f"unknown fault {fault!r}; choose from {sorted(FAULTS)}")
+        with self._lock:
+            self._faults.append(fault)
+
+    def _take(self, fault: str) -> bool:
+        if self._faults and self._faults[0] == fault:
+            self._faults.popleft()
+            return True
+        return False
+
+    def next_fault(self) -> str:
+        with self._lock:
+            return self._faults[0] if self._faults else ""
+
+    # -- conversation ------------------------------------------------------------------------
+
+    def send(self, session_id: str, text: str) -> str:
+        with self._lock:
+            self.sends += 1
+            session = self._sessions.setdefault(str(session_id or "default"), _Session())
+            blank = self._take("blank_reply")
+            timeout = self._take("timeout")
+            reply = self._dispatch(session, str(text or ""))
+            if timeout:
+                raise SimulatedTimeout("the assistant did not answer in time")
+            return "" if blank else reply
+
+    def _dispatch(self, session: _Session, text: str) -> str:
+        stripped = text.strip()
+        word = stripped.casefold().rstrip(".!")
+        if session.pending and session.pending.get("op") == "plan":
+            expected = f"Yes, create the Action Plan for {session.pending['account']}"
+            if stripped == expected:
+                return self._confirm(session)
+        if word in _CONFIRM_WORDS:
+            return self._confirm(session)
+        if word in _CANCEL_WORDS:
+            session.pending, session.items = None, deque()
+            return "Okay, nothing was changed."
+        if word in _MORE_WORDS:
+            return self._more(session)
+        if stripped.startswith("Read-only"):
+            return self._read_only(session, stripped)
+        lines = stripped.splitlines()
+        head = lines[0].strip() if lines else ""
+        if m := _PLAN_HEAD.match(head):
+            return self._plan_command(session, m.group(1), lines[1:])
+        if m := _BARRIER_HEAD.match(head):
+            return self._barrier_command(session, m.group(1), lines[1:])
+        if m := _ITEM_HEAD.match(head):
+            return self._item_command(session, m.group(1), lines[1:])
+        one_line = _norm(stripped)
+        if m := _RESOLVE.match(one_line):
+            return self._resolve_command(session, m.group(1), m.group(2).strip(), (m.group(3) or "").strip())
+        if m := _CLOSE_PLAN.match(one_line):
+            return self._close_command(session, *(g.strip() for g in m.groups()))
+        if m := _PULSE.match(one_line):
+            return self._pulse_command(session, *(g.strip() for g in m.groups()))
+        return (
+            "I can create or update Action Plans, Action Items, Adoption Barriers, and Customer Pulses, "
+            "or look records up read-only. I did not change anything."
+        )
+
+    # -- plans and items ---------------------------------------------------------------------
+
+    def _plan_items(self, f: dict[str, str]) -> list[dict[str, str]]:
+        items = []
+        for n in range(1, MAX_ITEMS_PER_PLAN + 2):
+            labels = [f"Action Item {n}"] + (["Action Item"] if n == 1 else [])
+            label = next((lb for lb in labels if lb in f), "")
+            if not label:
+                break
+            due = f.get(f"{label} Due Date", "")
+            items.append(
+                {
+                    "action": f[label],
+                    "due_date": "" if due.startswith("Leave blank") else due,
+                    "owner": f.get(f"{label} Owner", ""),
+                    "notes": f.get(f"{label} Notes", ""),
+                }
+            )
+        return items
+
+    def _plan_command(self, session: _Session, account: str, lines: list[str]) -> str:
+        f = _fields(lines)
+        items = self._plan_items(f)
+        problems = []
+        name = f.get("Action Plan Name", "")
+        if not name:
+            problems.append("Action Plan Name is required.")
+        elif len(name) > 80:
+            problems.append("Action Plan Name must be 80 characters or fewer.")
+        if f.get("Status", "") not in PLAN_CREATE_STATUSES:
+            problems.append(f"Status must be one of: {', '.join(PLAN_CREATE_STATUSES)}.")
+        if f.get("Priority", "") not in PLAN_PRIORITIES:
+            problems.append(f"Priority must be one of: {', '.join(PLAN_PRIORITIES)}.")
+        if f.get("Action Type", "") not in PLAN_ACTION_TYPES:
+            problems.append(f"Which Action Type? Choose one of: {', '.join(PLAN_ACTION_TYPES)}.")
+        subs = [s.strip() for s in re.split(r"[;,]", f.get("Action Sub Type", "")) if s.strip()]
+        if not subs or any(s not in PLAN_ACTION_SUB_TYPES for s in subs):
+            problems.append(f"Which Action Sub Type? Choose from: {', '.join(PLAN_ACTION_SUB_TYPES)}.")
+        product = f.get("Product", "")
+        owned = self._owned.get(account)
+        if not product:
+            problems.append("Which Product should the plan link to?")
+        elif owned is not None and product not in owned:
+            problems.append(f"I can only link a product this BU already owns: {', '.join(owned) or 'none on file'}.")
+        if len(items) > MAX_ITEMS_PER_PLAN:
+            problems.append(f"A plan can carry at most {MAX_ITEMS_PER_PLAN} action items in one request.")
+        for n, item in enumerate(items, 1):
+            if item["due_date"] and not _is_date(item["due_date"]):
+                problems.append(f"Action Item {n} Due Date must be YYYY-MM-DD.")
+        if problems:
+            session.pending = None
+            return _question(problems)
+        if self._take("duplicate") or any(
+            r["kind"] == "plan" and r["account"] == account and r.get("name") == name for r in self._records.values()
+        ):
+            session.pending = None
+            return f'An Action Plan named "{name}" already exists for {account}. Do you want to create another one? Send the request again to proceed.'
+        record = {
+            "name": name,
+            "status": f["Status"],
+            "priority": f["Priority"],
+            "action_type": f["Action Type"],
+            "action_sub_type": ", ".join(subs),
+            "reason": f.get("Reason", ""),
+            "description": f.get("Description", ""),
+            "product": product,
+        }
+        session.pending = {"op": "plan", "account": account, "record": record, "items": items}
+        shown = dict(record)
+        if self._take("preview_mismatch"):
+            shown["priority"] = next(p for p in PLAN_PRIORITIES if p != record["priority"])
+        rows = [
+            ("Action Plan Name", shown["name"]),
+            ("BU / Account", account),
+            ("Status", shown["status"]),
+            ("Priority", shown["priority"]),
+            ("Action Type", shown["action_type"]),
+            ("Action Sub Type", shown["action_sub_type"]),
+            ("Reason", shown["reason"]),
+            ("Description", shown["description"]),
+            ("Linked Product/Service", shown["product"]),
+            # SANDBOX_VERIFICATION, S4.2: both lines ignored. Dash denotes an empty simulator field.
+            ("Due Date", "-"),
+        ]
+        body = "\n".join(f"{k}: {v}" for k, v in rows if v)
+        count = f"\nAction items to add after the plan: {len(items)}" if items else ""
+        return f"Here is the Action Plan preview:\n{body}{count}\n{PREVIEW_CUES['plan']}."
+
+    def _item_preview(self, plan_name: str, item: dict[str, str]) -> str:
+        rows = [("Action", item["action"]), ("Due date", item["due_date"]), ("Owner", item["owner"]), ("Notes", item["notes"])]
+        if self._take("preview_mismatch"):
+            rows[0] = ("Action", item["action"][: max(1, len(item["action"]) // 2)] + "...")
+        body = "\n".join(f"{k}: {v}" for k, v in rows if v)
+        return f"Here is the action item preview on {plan_name}:\n{body}\n{PREVIEW_CUES['item']}."
+
+    def _item_command(self, session: _Session, plan_id: str, lines: list[str]) -> str:
+        plan = self._lookup_id(plan_id)
+        bare = {}
+        for raw in lines:
+            key, sep, value = raw.partition(":")
+            if sep:
+                bare.setdefault(key.strip(), value.strip())
+        problems = []
+        if plan is None or plan["kind"] != "plan":
+            problems.append(f"I could not find an Action Plan with ID {plan_id}.")
+        if not bare.get("Name"):
+            problems.append("Name is required.")
+        if not _is_date(bare.get("Due Date", "")):
+            problems.append("Due Date must be YYYY-MM-DD.")
+        if not bare.get("Owner"):
+            problems.append("Owner is required.")
+        if bare.get("Status", ITEM_ADD_STATUS) != ITEM_ADD_STATUS:
+            problems.append(f"A new action item starts as {ITEM_ADD_STATUS}.")
+        if problems:
+            session.pending = None
+            return _question(problems)
+        item = {"action": bare["Name"], "due_date": bare["Due Date"], "owner": bare["Owner"], "notes": bare.get("Notes", "")}
+        session.pending = {"op": "item", "plan_id": plan["id"], "item": item}
+        return self._item_preview(plan["name"], item)
+
+    def _add_item(self, plan: dict[str, Any], item: dict[str, str]) -> str:
+        iid = self._store("item", plan["account"], plan_id=plan["id"], status=ITEM_ADD_STATUS, **item)
+        plan.setdefault("items", []).append(iid)
+        return iid
+
+    def _link(self, kind: str, rid: str) -> str:
+        if self._take("disconnect"):
+            raise ConnectionResetError("disconnected after saving")
+        if self._take("mismatch"):
+            rid = self._new_id(kind)
+        if self._take("no_record_link"):
+            return "Done. The record is saved."
+        return f"{ID_LABELS[kind]}: {rid}\n{RECORD_URL.format(obj=RECORD_SHAPES[kind][1], rid=rid)}"
+
+    # -- barriers ----------------------------------------------------------------------------
+
+    def _barrier_command(self, session: _Session, account: str, lines: list[str]) -> str:
+        f = _fields(lines)
+        reason = f.get("Barrier Reason", "").split(" :: ")[-1].strip()
+        problems = []
+        if not f.get("Product / Feature"):
+            problems.append("Which Product / Feature is affected?")
+        if reason not in BARRIER_NEXT_STEP_BY_REASON:
+            problems.append("Barrier Reason must be one of the CSConsole reasons.")
+        if f.get("Severity", "") not in BARRIER_SEVERITIES:
+            problems.append(f"Severity must be one of: {', '.join(BARRIER_SEVERITIES)}.")
+        expected_step = BARRIER_NEXT_STEP_BY_REASON.get(reason, "")
+        if expected_step and f.get("Next Step", expected_step) != expected_step:
+            problems.append(f"Next Steps for {reason} is {expected_step}.")
+        if reason in AHA_JIRA_REQUIRED_REASONS and not f.get("Aha/Jira Link"):
+            problems.append(f"{reason} needs an Aha/Jira Link.")
+        description = f.get("Description", "")
+        if not description:
+            problems.append("Description is required.")
+        elif len(description) > MAX_BARRIER_DESCRIPTION:
+            problems.append(f"Description must be {MAX_BARRIER_DESCRIPTION} characters or fewer.")
+        if problems:
+            session.pending = None
+            return _question(problems)
+        product = f["Product / Feature"]
+        if self._take("duplicate") or any(
+            r["kind"] == "barrier" and r["account"] == account and r.get("status") == "Open"
+            and r.get("reason") == reason and r.get("product") == product
+            for r in self._records.values()
+        ):
+            session.pending = None
+            return f"An Open Adoption Barrier for {reason} on {product} already exists for {account}. I did not create a new one."
+        record = {
+            "name": reason,
+            "reason": reason,
+            "product": product,
+            "description": description,
+            "severity": f["Severity"],
+            "status": "Open",
+            "next_step": expected_step,
+            "sr": f.get("TAC SR", ""),
+            "aha_jira_link": f.get("Aha/Jira Link", ""),
+            "notes": f.get("Additional Notes", ""),
+        }
+        session.pending = {"op": "barrier", "account": account, "record": record}
+        label = "Product/Service" if self._take("label_drift") else "Product"
+        severity = record["severity"]
+        if self._take("preview_mismatch"):
+            severity = next(s for s in BARRIER_SEVERITIES if s != severity)
+        rows = [
+            f"Account Name {account}",
+            f"Adoption Barrier Reason {f['Barrier Reason']}",
+            f"Severity {severity}",
+            "Status Open",
+            f"Next Steps {expected_step}",
+            f"{label} {product}",
+            f"Additional Details {description}",
+        ]
+        if record["sr"]:
+            rows.append(f"TAC SR {record['sr']}")
+        return "Here is the Adoption Barrier preview:\n" + "\n".join(rows) + f"\n{PREVIEW_CUES['barrier']}."
+
+    def _resolve_command(self, session: _Session, rid: str, status: str, description: str) -> str:
+        barrier = self._lookup_id(rid)
+        problems = []
+        if barrier is None or barrier["kind"] != "barrier":
+            problems.append(f"I could not find an Adoption Barrier with ID {rid}.")
+        elif barrier.get("status") != "Open":
+            problems.append(f"Adoption Barrier {rid} is already {barrier.get('status')}; there is nothing to change.")
+        if status != "Resolved":
+            problems.append("Status can only move to Resolved here.")
+        if len(description) > MAX_RESOLVE_DESCRIPTION:
+            problems.append(f"Description must be {MAX_RESOLVE_DESCRIPTION} characters or fewer.")
+        if problems:
+            session.pending = None
+            return _question(problems)
+        session.pending = {"op": "resolve", "id": barrier["id"], "description": description}
+        rows = [f"Adoption Barrier {barrier['id']}", "Status: Open \u2192 Resolved"]
+        if description:
+            rows.append(f"Additional Details: {barrier.get('description', '')} \u2192 {description}")
+        return "Here is the update preview:\n" + "\n".join(rows) + f"\n{PREVIEW_CUES['resolve']}."
+
+    def _close_command(self, session: _Session, rid: str, status: str, closed_reason: str, description: str) -> str:
+        plan = self._lookup_id(rid)
+        problems = []
+        if plan is None or plan["kind"] != "plan":
+            problems.append(f"I could not find an Action Plan with ID {rid}.")
+        elif plan.get("status") in ("Closed \u2013 Cancelled", "Closed - Cancelled"):
+            problems.append(f"Action Plan {rid} is already cancelled.")
+        if status not in ("Closed \u2013 Cancelled", "Closed - Cancelled"):
+            problems.append("Status must be Closed - Cancelled to cancel a plan.")
+        if closed_reason not in PLAN_CLOSED_REASONS:
+            problems.append(f"Closed Reason must be one of: {', '.join(PLAN_CLOSED_REASONS)}.")
+        if problems:
+            session.pending = None
+            return _question(problems)
+        session.pending = {"op": "close", "status": status, "id": plan["id"], "closed_reason": closed_reason, "description": description}
+        rows = [
+            f"Action Plan {plan['id']} ({plan['name']})",
+            f"Status: {plan['status']} \u2192 {status}",
+            f"Closed Reason: {closed_reason}",
+            f"Description: {description}",
+        ]
+        return "Here is the update preview:\n" + "\n".join(rows) + f"\n{PREVIEW_CUES['close']}."
+
+    # -- pulse -------------------------------------------------------------------------------
+
+    def _pulse_command(self, session: _Session, account: str, color: str, category: str, product: str, comment: str) -> str:
+        problems = []
+        normalized = PULSE_COLORS.get(color.casefold(), "")
+        if not normalized:
+            problems.append("Color must be Green, Yellow, Red, or Gray.")
+        if not product:
+            problems.append("Product is required.")
+        if not comment:
+            problems.append("Comment is required.")
+        elif len(comment) > MAX_PULSE_COMMENT:
+            problems.append(f"Comment must be {MAX_PULSE_COMMENT} characters or fewer.")
+        if problems:
+            session.pending = None
+            return _question(problems)
+        existing = next(
+            (r for r in self._records.values() if r["kind"] == "pulse" and r["account"] == account and r.get("product") == product),
+            None,
+        )
+        session.pending = {
+            "op": "pulse",
+            "account": account,
+            "existing": existing["id"] if existing else "",
+            "record": {"color": normalized, "category": category, "product": product, "comment": comment},
+        }
+        shown_comment = comment[: len(comment) // 2] + "..." if self._take("preview_mismatch") else comment
+        note = f"\nThis updates the existing pulse {existing['id']}." if existing else ""
+        return (
+            f"Here is the pulse update for {account}:\nProduct: {product}\nColor: {normalized}\n"
+            f"Comment: {shown_comment}{note}\n{PREVIEW_CUES['pulse']}."
+        )
+
+    # -- confirm -----------------------------------------------------------------------------
+
+    def _confirm(self, session: _Session) -> str:
+        pending, session.pending = session.pending, None
+        if pending is None:
+            if session.items:
+                return self._next_item(session)
+            return "There is nothing waiting for confirmation. I did not change anything."
+        op = pending["op"]
+        if op == "plan":
+            rid = self._store("plan", pending["account"], **pending["record"])
+            session.plan_id, session.plan_name = rid, pending["record"]["name"]
+            session.items = deque(pending["items"])
+            head = f'Created Action Plan "{session.plan_name}".\n{self._link("plan", rid)}'
+            if session.items:
+                item = session.items[0]
+                session.pending = {"op": "plan_item", "plan_id": rid, "item": item}
+                return head + "\n\n" + self._item_preview(session.plan_name, item)
+            return head
+        if op in {"item", "plan_item"}:
+            plan = self._records[pending["plan_id"]]
+            iid = self._add_item(plan, pending["item"])
+            text = f'Added action item "{pending["item"]["action"]}" ({ITEM_ADD_STATUS}).\n{self._link("item", iid)}'
+            if op == "plan_item":
+                session.items.popleft()
+                if session.items:
+                    item = session.items[0]
+                    session.pending = {"op": "plan_item", "plan_id": plan["id"], "item": item}
+                    return text + "\n\n" + self._item_preview(plan["name"], item)
+                text += f"\nAll action items are on {plan['name']}."
+            return text
+        if op == "barrier":
+            rid = self._store("barrier", pending["account"], **pending["record"])
+            return f'Created Adoption Barrier "{pending["record"]["name"]}" (Open).\n{self._link("barrier", rid)}'
+        if op == "resolve":
+            barrier = self._records[pending["id"]]
+            barrier["status"] = "Resolved"
+            barrier["closed_date"] = date.today().isoformat()
+            if pending["description"]:
+                barrier["description"] = pending["description"]
+            return f"Updated Adoption Barrier to Resolved.\nRecord ID: {barrier['id']}"
+        if op == "close":
+            plan = self._records[pending["id"]]
+            plan.update(status=pending["status"], closed_reason=pending["closed_reason"], description=pending["description"])
+            return f"Updated Action Plan to {plan['status']}.\nRecord ID: {plan['id']}"
+        if op == "pulse":
+            if pending["existing"]:
+                pulse = self._records[pending["existing"]]
+                pulse.update(pending["record"])
+                return f"Updated Customer Pulse for {pending['account']}.\n{self._link('pulse', pulse['id'])}"
+            rid = self._store("pulse", pending["account"], **pending["record"])
+            return f"Created Customer Pulse for {pending['account']}.\n{self._link('pulse', rid)}"
+        return "There is nothing waiting for confirmation. I did not change anything."
+
+    def _next_item(self, session: _Session) -> str:
+        plan = self._records.get(session.plan_id)
+        if plan is None:
+            session.items = deque()
+            return "There is nothing waiting for confirmation. I did not change anything."
+        item = session.items[0]
+        session.pending = {"op": "plan_item", "plan_id": plan["id"], "item": item}
+        return self._item_preview(plan["name"], item)
+
+    # -- read-only lookups -------------------------------------------------------------------
+
+    def _read_only(self, session: _Session, text: str) -> str:
+        bu = _LOOKUP_BU.search(text)
+        if not bu:
+            return 'Which BU should I look up? Name it as for BU "<account>".'
+        account = bu.group(1)
+        if named := _LOOKUP_PLAN_NAME.search(text):
+            hits = [r for r in self._records.values() if r["kind"] == "plan" and r["account"] == account and r.get("name") == named.group(1)]
+            if not hits:
+                return f'No Action Plan named "{named.group(1)}" exists for {account}.'
+            out = []
+            for plan in hits:
+                out.append(
+                    f"Action Plan {plan['name']} ({plan['status']})\nRecord ID: {plan['id']}\n"
+                    + RECORD_URL.format(obj=RECORD_SHAPES["plan"][1], rid=plan["id"])
+                )
+                for iid in plan.get("items", []):
+                    item = self._records[iid]
+                    out.append(f"- {item['action']} ({item['status']}): {RECORD_URL.format(obj=RECORD_SHAPES['item'][1], rid=iid)}")
+            return "\n".join(out)
+        lowered = text.casefold()
+        if "barrier" in lowered:
+            kind, header = "barrier", ["#", "Adoption Barrier", "Status", "Severity", "Product", "Record ID"]
+        elif "pulse" in lowered:
+            kind, header = "pulse", ["#", "Customer Pulse", "Color", "Product", "Comment", "Record ID"]
+        else:
+            kind, header = "plan", ["#", "Action Plan", "Status", "Linked Product", "Target Date", "Record ID"]
+        rows = []
+        for r in (self._records[k] for k in self._order):
+            if r["kind"] != kind or r["account"] != account:
+                continue
+            if kind == "barrier":
+                rows.append([r.get("name", ""), r.get("status", ""), r.get("severity", ""), r.get("product", "") or "-", r["id"]])
+            elif kind == "pulse":
+                rows.append(["Customer Pulse", r.get("color", ""), r.get("product", "") or "-", r.get("comment", ""), r["id"]])
+            else:
+                rows.append([r.get("name", ""), r.get("status", ""), r.get("product", "") or "-", r.get("target_date", "") or "-", r["id"]])
+        session.lookup = {"header": header, "rows": rows, "offset": 0, "account": account, "kind": kind}
+        return self._page(session)
+
+    def _page(self, session: _Session) -> str:
+        look = session.lookup
+        assert look is not None
+        rows, start = look["rows"], look["offset"]
+        if not rows:
+            session.lookup = None
+            return f"No {look['kind']} records found for {look['account']}."
+        chunk = rows[start : start + PAGE_SIZE]
+        lines = ["\t".join(look["header"])]
+        lines += ["\t".join([str(start + i + 1), *row]) for i, row in enumerate(chunk)]
+        end = start + len(chunk)
+        footer = f"Showing {start + 1}-{end} of {len(rows)}."
+        rest = len(rows) - end
+        if rest > 0:
+            footer += f" Reply 'more' for the next {min(PAGE_SIZE, rest)}."
+            look["offset"] = end
+        else:
+            session.lookup = None
+        return "\n".join(lines) + "\n" + footer
+
+    def _more(self, session: _Session) -> str:
+        if session.lookup is None:
+            return "There is no further page to show."
+        return self._page(session)
+
+
+# ---------------------------------------------------------------------------------------------
+# HTTP transport (loopback only)
+# ---------------------------------------------------------------------------------------------
+
+
+class CSAMockServer:
+    """Serve a ``CSAMockAssistant`` on loopback: POST /chat, GET /health, GET /record?id=."""
+
+    def __init__(
+        self,
+        assistant: CSAMockAssistant | None = None,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        timeout_delay_s: float = 2.0,
+        inject_disconnect: bool = False,
+        inject_mismatch: bool = False,
+        inject_duplicate: bool = False,
+        myagent_reply: str = "",
+    ) -> None:
+        self.myagent_reply = myagent_reply
+        if host not in LOOPBACK_HOSTS:
+            raise ValueError("the CSA mock binds to loopback only")
+        self.assistant = assistant or CSAMockAssistant()
+        for fault, enabled in (("disconnect", inject_disconnect), ("mismatch", inject_mismatch),
+                               ("duplicate", inject_duplicate)):
+            if enabled:
+                self.assistant.inject(fault)
+        self.timeout_delay_s = timeout_delay_s
+        self._httpd = ThreadingHTTPServer((host, port), self._handler())
+        self._httpd.daemon_threads = True
+        self._thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        host, port = self._httpd.server_address[:2]
+        return f"http://{host}:{port}"
+
+    def _browser_page(self, myagent: bool) -> bytes:
+        """Local-only two-tab interface for a fictional packet and the existing CSA simulator."""
+        import html
+
+        title = "MyAgent" if myagent else "Customer Success Assistant"
+        evidence = html.escape(self.myagent_reply if myagent else "")
+        return f"""<!doctype html><html lang="en"><meta charset="utf-8">
+<title>{title} | Offline simulation</title>
+<style>body{{background:#12243a;color:white;font:18px system-ui;max-width:860px;margin:4vh auto}}
+textarea,button{{font:inherit;padding:.5em}}textarea{{display:block;width:95%}}
+[role=region]{{white-space:pre-wrap;overflow-wrap:anywhere;padding:1em;background:#203a50;margin:1em 0}}</style>
+<strong>ConsoleIQ / FICTIONAL SIMULATION ONLY</strong><h1><button aria-pressed="true" aria-label="{title}">{title}</button></h1>
+<button aria-label="New chat" id="fresh">New chat</button><main></main>
+<textarea rows="6" aria-label="Message editor"></textarea><button aria-label="Send message" id="send">Send message</button>
+<template id="evidence">{evidence}</template>
+<script>
+const box=document.querySelector('textarea'), send=document.querySelector('#send'),
+ fresh=document.querySelector('#fresh'), historyBox=document.querySelector('main');
+let session=crypto.randomUUID();
+const readOnly={json.dumps(myagent)};
+fresh.hidden=readOnly;
+fresh.onclick=()=>{{session=crypto.randomUUID();historyBox.replaceChildren();box.value=''}};
+send.onclick=async()=>{{
+ const message=box.value;
+ if (!message.trim() || send.disabled) return;
+ box.disabled=send.disabled=fresh.disabled=true;
+ send.setAttribute('aria-label','Stop generating');
+ send.textContent='Stop request';
+ box.value='';
+ const answer=document.createElement('div');
+ answer.setAttribute('role','region');
+ answer.setAttribute('aria-label','Assistant response');
+ answer.dataset.isStreaming='true';
+ historyBox.append(answer);
+ try {{
+   if(readOnly){{
+     answer.textContent=message.startsWith('Read-only') ?
+       document.querySelector('#evidence').content.textContent : 'Read-only requests only';
+   }} else {{
+     const response=await fetch('/chat',{{method:'POST', headers:{{'Content-Type':'application/json'}},
+       body:JSON.stringify({{session,message}})}});
+     if(!response.ok) throw Error();
+     answer.textContent=(await response.json()).reply;
+   }}
+ }} catch {{answer.textContent='Unconfirmed response. Stop.'}}
+ answer.dataset.isStreaming='false';
+ send.setAttribute('aria-label','Send message');
+ send.textContent='Send message';
+ box.disabled=send.disabled=fresh.disabled=false;
+}};
+</script></html>""".encode()
+
+    def _handler(self) -> type[BaseHTTPRequestHandler]:
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def _json(self, code: int, obj: dict[str, Any]) -> None:
+                body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                parsed = urlparse.urlparse(self.path)
+                if parsed.path in {"/myagent/chat", "/app/home"}:
+                    body = server._browser_page(parsed.path == "/myagent/chat")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Security-Policy", "default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if parsed.path == "/health":
+                    self._json(200, {"ok": True, "sends": server.assistant.sends})
+                    return
+                if parsed.path == "/record":
+                    rid = urlparse.parse_qs(parsed.query).get("id", [""])[0]
+                    found = server.assistant.record(rid)
+                    self._json(200 if found else 404, {"record": found})
+                    return
+                self._json(404, {"error": "not found"})
+
+            def do_POST(self) -> None:
+                if urlparse.urlparse(self.path).path != "/chat":
+                    self._json(404, {"error": "not found"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = -1
+                if length < 0 or length > MAX_BODY:
+                    self._json(413, {"error": "body too large"})
+                    return
+                try:
+                    payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._json(400, {"error": "invalid JSON"})
+                    return
+                message = payload.get("message") if isinstance(payload, dict) else None
+                if not isinstance(message, str):
+                    self._json(400, {"error": "message must be a string"})
+                    return
+                session = str(payload.get("session") or "default")
+                try:
+                    reply = server.assistant.send(session, message)
+                except ConnectionResetError:
+                    self.close_connection = True
+                    return
+                except SimulatedTimeout:
+                    time.sleep(server.timeout_delay_s)
+                    self._json(504, {"error": "timeout"})
+                    return
+                self._json(200, {"reply": reply})
+
+        return Handler
+
+    def start(self) -> CSAMockServer:
+        self._thread = threading.Thread(target=self._httpd.serve_forever, name="csa-mock", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+    def __enter__(self) -> Self:
+        return self.start()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.stop()
+
+
+def send_chat(base_url: str, session: str, message: str, *, timeout: float = 5.0) -> str:
+    """POST one chat turn to a loopback CSA mock. Raises ``TimeoutError`` when no reply arrives."""
+    parsed = urlparse.urlparse(base_url)
+    if parsed.scheme != "http" or parsed.hostname not in LOOPBACK_HOSTS:
+        raise ValueError("send_chat talks to a loopback CSA mock only")
+    body = json.dumps({"session": session, "message": message}).encode("utf-8")
+    req = urlrequest.Request(
+        base_url.rstrip("/") + "/chat", data=body, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    try:
+        with urlrequest.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))["reply"]
+    except urlerror.HTTPError as exc:
+        if exc.code == 504:
+            raise TimeoutError("the assistant did not answer in time") from exc
+        raise
+    except urlerror.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise TimeoutError("the assistant did not answer in time") from exc
+        raise
+
+
+def parse_server_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run an offline loopback CSA simulator")
+    parser.add_argument("--port", type=int, default=0)
+    faults = parser.add_mutually_exclusive_group()
+    for name in ("disconnect", "mismatch", "duplicate"):
+        faults.add_argument(f"--inject-{name}", dest="fault", action="store_const", const=name,
+                            help=f"One-shot {name} drill")
+    return parser.parse_args(argv)
+
+
+def server_from_args(argv: list[str] | None = None) -> CSAMockServer:
+    args = parse_server_args(argv)
+    return CSAMockServer(port=args.port, **({f"inject_{args.fault}": True} if args.fault else {}))
+
+
+if __name__ == "__main__":
+    with server_from_args() as server:
+        print(server.url, flush=True)
+        try:
+            threading.Event().wait()
+        except KeyboardInterrupt:
+            pass

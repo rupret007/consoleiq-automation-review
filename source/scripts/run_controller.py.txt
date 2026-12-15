@@ -1,0 +1,169 @@
+"""Single local controller for an attended run. Hold a lease across browser turns."""
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import secrets
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from csconsole_myagent.ledger_verify import KitError
+
+ENV = "CONSOLEIQ_CONTROLLER_KEY"
+
+
+@contextlib.contextmanager
+def mutex(run):
+    fd = os.open(
+        run / ".controller.guard", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
+    )
+    with os.fdopen(fd, "r+") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise KitError(
+                "CONTROLLER_LOCK_HELD: another operation is running"
+            ) from None
+        yield
+
+
+def read_owner(run):
+    path = run / ".controller.lock"
+    if path.is_symlink():
+        raise KitError("Linked controller lock refused")
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text())
+        if type(data["pid"]) is not int or not 0 < data["pid"] < 2**31:
+            raise ValueError
+        if data["controller"] not in (
+            "cursor_agent_hub",
+            "standalone_cockpit",
+            "cli_manual",
+        ):
+            raise ValueError
+        return data
+    except (KeyError, TypeError, ValueError):
+        raise KitError(
+            "Malformed controller lock. Inspect locally before recovery."
+        ) from None
+
+
+def alive(owner):
+    try:
+        os.kill(owner["pid"], 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def held(owner):
+    return KitError(
+        f"CONTROLLER_LOCK_HELD: {owner['controller']} (PID {owner['pid']}). Release there first."
+    )
+
+
+def digest(key):
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+@contextlib.contextmanager
+def lease(run, controller, takeover=False):
+    from scripts import real_run_kit as kit
+
+    key = secrets.token_hex(32)
+    path = run / ".controller.lock"
+    info = {
+        "controller": controller,
+        "pid": os.getpid(),
+        "locked_at": datetime.now(UTC).isoformat(),
+        "key_digest": digest(key),
+    }
+    with mutex(run):
+        old = read_owner(run)
+        if old:
+            if alive(old):
+                raise held(old)
+            if not takeover:
+                raise KitError(
+                    "STALE_CONTROLLER: explicitly claim this run before proceeding"
+                )
+            with kit.ledger_lock(run):
+                entries = kit.read_ledger(run)
+                kit.repair_head_if_one_behind(run, entries)
+                if kit.verify_ledger(run, entries):
+                    raise KitError("Cannot claim an unverified ledger")
+                event_id = secrets.token_hex(12)
+                kit.write_json_new(run / (".controller.archive-" + event_id), old)
+                kit._append(
+                    run,
+                    entries,
+                    {
+                        "id": "MILESTONE@CONTROLLER_TAKEOVER@" + event_id,
+                        "event": "CONTROLLER_TAKEOVER",
+                        "note": f"{old['controller']} PID {old['pid']} to {controller} PID {os.getpid()}",
+                    },
+                )
+                kit.write_json(path, info)
+        else:
+            kit.write_json_new(path, info)
+    try:
+        yield key
+    finally:
+        with mutex(run):
+            if read_owner(run) == info:
+                path.unlink()
+
+
+@contextlib.contextmanager
+def kit_operation(run):
+    key = os.environ.get(ENV)
+    if not key:
+        with lease(run, "cli_manual"):
+            yield
+        return
+    with mutex(run):
+        owner = read_owner(run)
+        if not owner or not alive(owner) or owner.get("key_digest") != digest(key):
+            raise KitError("Controller expired or belongs to another run")
+        yield
+
+
+def main():
+    from scripts import real_run_kit as kit
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run")
+    parser.add_argument("--cursor", action="store_true")
+    parser.add_argument("--claim-stale", action="store_true")
+    args = parser.parse_args()
+    from scripts.browser_profile import private_directory
+
+    private_directory(private_directory(kit.REAL_HOME) / "runs")
+    run = kit.resolve_run_dir(args.run, real=True)
+    with lease(
+        run, "cursor_agent_hub" if args.cursor else "cli_manual", args.claim_stale
+    ) as key:
+        print(
+            "Controller active. Use this shell for kit commands. Exit to release.",
+            flush=True,
+        )
+        return subprocess.call(
+            ["/bin/sh", "-i"], env={**os.environ, ENV: key, "RUN": str(run)}
+        )
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KitError as exc:
+        sys.exit(str(exc))

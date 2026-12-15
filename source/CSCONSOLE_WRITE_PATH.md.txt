@@ -1,0 +1,240 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## Real-run kit: governed live writes through Circuit (`scripts/real_run_kit.py`)
+
+The kit turns a reviewed MyAgent evidence packet into exact Customer Success Assistant messages
+and tracks each one until its record is linked and checked. It never sends: a person (or the
+operator's guided Cursor session) pastes, reads back, and presses Send once per named approval.
+
+- **Run folder:** `--real --run-dir ~/.csconsole-myagent/runs/<run>` (folders `0700`, files
+  `0600`, outside git). `--simulate` uses a temp folder for fictional or sandbox runs.
+- **Before anything is sent:** `baseline` stores the read-only CSConsole state, `check` verifies
+  the evidence packet, `prepare` gates the approved plans and barriers (exact fields, owners,
+  picklists, Next Steps, products owned on the account) and writes the messages, and
+  `ledger stage` records each message by SHA-256. `pulse` gates the account's one Customer
+  Pulse (Green, Yellow, Red, or Gray; Gray means lost).
+- **Ledger states:** `staged -> pasted -> sent_unconfirmed -> confirmed_unlinked -> linked ->
+  checked -> logged`, with `unclear` and `failed` for anything else. The ledger is hash-chained
+  and locked; `ledger verify` fails on any edit. `pasted` needs a read-back file whose SHA-256
+  matches the staged text exactly. Get new named approval and read the composer again.
+  Before Send, run `ledger move ID sent_unconfirmed --readback FILE --approved-account ACCOUNT`.
+  Approve the preview and each child separately. Stop and reconcile an interrupted turn without retrying. A record ID links to
+  one message only.
+- **Checking the assistant's preview:** `preview-fields <ID> [--preview-file F]` lists what the
+  preview must show (plan fields, each item's action, due date, owner, and notes, a barrier's
+  reason, severity, Next Steps, and product, a pulse's color and comment) and, for items, which
+  governed item a preview matches by content, so an item shown out of order is still checked.
+- **Barrier Next Steps:** set per reason, not per owning team (for example, Customer is
+  Unresponsive is `CS Action`; Documentation Not Found or Insufficient is `BE Action`). The kit
+  holds the assistant's full 25-reason map.
+- **After Send:** `lookup-prompt` builds a read-only lookup for a confirmed plan with no link;
+  `add-item <plan ID> --item N --reason TEXT` stages an Action Item the assistant left off a
+  linked plan, in the assistant's own `Add an Action Item to Action Plan ID <ID>:` form;
+  `close-prompt` builds an ID-based close (or cancel) for cleanup.
+- **Rules learned on the first multi-plan real run (2026-12-14):**
+  - Build `owned_products` with `baseline --owned-from-lookup FILE` from a saved assistant plan
+    table. The assistant links only products the BU already owns; `prepare` warns when the list
+    is empty.
+  - Action Item names are 80 characters or fewer; `prepare` refuses longer ones.
+  - Staged order is paste order: an earlier staged message must be `checked` before a later one
+    can be `pasted`, so stage the pilot first.
+  - Skip a touch an existing plan already covers with `excluded_touch_ids` and the reason
+    "already covered by existing CSConsole plan: TITLE".
+  - Use a fresh thread for every paste and every lookup. The read-only CSConsole tools lag new
+    records, so the assistant lookup is the verification. Its plan table shows 50 rows at a time,
+    so ask one narrow follow-up if the plan ID is not on the page.
+  - The preview does not show Template or Target Date, and the table shows Due Date as `-`.
+- **Rules learned on the judged-barrier run (2026-12-14):**
+  - Ask MyAgent for judged `barrier_candidates`; zero is a valid answer. For a judged packet,
+    `prepare` needs a decision and a basis for every candidate and writes the decisions file,
+    including `no_barriers`.
+  - A reason new to the account needs `prepare --allow-new-reason`. Customer is Unresponsive and
+    Documentation Not Found or Insufficient are refused until a sandbox create settles them.
+  - Resolve a barrier that was open before the run with `resolve-barrier --record-id ID --basis
+    TEXT`. Prefer `--status-only`: `Description:` replaces the barrier's Additional Details. Save a
+    copy of the Additional Details before any resolve that replaces them.
+  - The barrier preview labels the product "Product" or "Product/Service"; the record Name is the
+    Barrier Reason, so the Title in the prompt is not stored.
+  - A pulse update for a product that already has a pulse keeps the record, changes color and
+    comment, and does not show or store a Category.
+- **Refusals are the safety working:** a refused write is marked `unclear`, then `failed` with a
+  note, and is never retried. A refused Customer Pulse gets one `--replace-failed-pulse` attempt.
+- **MyAgent evidence requests:** `myagent-log` records each read-only request and reply as hashes
+  and times only.
+- **Ledger tools (v1.2.0):** `ledger verify --json` adds states, blocking messages, milestones,
+  the chain tip, and the head file. `ledger export --format json|csv [--out FILE]` writes every
+  line to a new 0600 file (never overwritten); CSV cells that start with `=`, `+`, `-`, or `@`
+  are prefixed with `'`. A window whose barrier review approved nothing gets one
+  `NO_BARRIERS_STAGED` milestone line when it is staged, chained like any other line. It records
+  the decision and never changes a message state.
+- **Run audit (v1.2.0):** `consoleiq audit <run_dir> [--json]` re-checks the chain on its own,
+  checks that the shipped prompts still match `USER_GUIDE.md`, and prints reversal text for
+  linked records: a plan cancel (`Closed – Cancelled`, `Opened in Error`) and a barrier
+  status-only resolve. It withholds reversals while the chain fails. The text is pasted by the
+  same rules as any other message; the audit never sends.
+- **Offline rehearsal (v1.2.0):** `csconsole_myagent.simulator` plays the assistant's flows in
+  the kit's formats, with injected faults, so a run can be rehearsed end to end with no Circuit
+  session: `scripts/generate_fictional_accounts.py` builds fictional inputs and
+  `scripts/sim_drive.py` drives the staged messages. Use `--simulate` run folders only. The
+  simulator is not evidence of how the real assistant behaves; the sandbox is.
+- **Run Cockpit (v1.2.0):** the local app's Run Cockpit tab shows the run folders under
+  `~/.csconsole-myagent/runs` (the Ledger Visualizer, the Barrier Review Matrix, and a
+  copy-only Pulse Studio). It has no Send and writes nothing.
+
+Live probes and drills run only on `BU - EXAMPLE SANDBOX`. Every record created on the sandbox
+is listed in [docs/SANDBOX_VERIFICATION.md](docs/SANDBOX_VERIFICATION.md).

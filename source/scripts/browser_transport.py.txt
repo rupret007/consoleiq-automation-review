@@ -1,0 +1,93 @@
+"""Cursor-configured, isolated Playwright MCP stdio client for browser rehearsals."""
+
+import itertools
+import json
+import subprocess
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+
+from scripts.browser_profile import launch_command
+
+root = Path(__file__).resolve().parents[1]
+specs = json.loads((root / ".cursor/mcp.json").read_text())["mcpServers"]
+
+
+@contextmanager
+def server(name, options, home):
+    cfg = specs[name]
+    args = (
+        [cfg["command"]]
+        + [arg.replace("${workspaceFolder}", str(root)) for arg in cfg["args"]]
+        + options
+    )
+    if name == "playwright-browser":
+        if cfg != {
+            "command": "python3",
+            "args": ["${workspaceFolder}/scripts/browser_profile.py"],
+        }:
+            raise RuntimeError("Unexpected browser configuration.")
+        args = [*launch_command(Path(home), rehearsal=True), *options]
+    with subprocess.Popen(
+        args,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        cwd=home,
+        encoding="utf-8",
+    ) as p:
+        watchdog = threading.Timer(900, p.kill)
+        watchdog.daemon = True
+        watchdog.start()
+
+        request_ids = itertools.count(1)
+
+        def rpc(method, params, *, notification=False):
+            idx = None if notification else next(request_ids)
+            req = {"jsonrpc": "2.0", "method": method, "params": params}
+            if idx:
+                req["id"] = idx
+            p.stdin.write(json.dumps(req) + "\n")
+            p.stdin.flush()
+            while idx:
+                line = p.stdout.readline()
+                if not line:
+                    raise RuntimeError(name + " exited")
+                msg = json.loads(line)
+                if msg.get("id") == idx:
+                    if "error" in msg:
+                        raise ValueError(msg["error"])
+                    return msg["result"]
+
+        try:
+            info = rpc(
+                "initialize",
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "offline-check", "version": "1"},
+                },
+            )
+            rpc("notifications/initialized", {}, notification=True)
+            tools = {
+                x["name"]: x["inputSchema"] for x in rpc("tools/list", {})["tools"]
+            }
+            print(name, info["serverInfo"], len(tools), "tools")
+
+            def call(tool, **args):
+                if tool not in tools:
+                    raise RuntimeError(f"Missing MCP tool {tool}")
+                res = rpc("tools/call", {"name": tool, "arguments": args})
+                text = res["content"][0]["text"]
+                if res.get("isError"):
+                    raise ValueError(tool + " " + text[:240])
+                return text
+
+            yield call
+        finally:
+            watchdog.cancel()
+            p.stdin.close()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()

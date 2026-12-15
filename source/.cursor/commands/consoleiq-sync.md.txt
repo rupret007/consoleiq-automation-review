@@ -1,0 +1,26 @@
+# ConsoleIQ sync (paste and stop)
+
+Prepare a governed Circuit Web write for the account the CSM names, paste it, and stop. This
+command never presses Send. To send, the CSM runs `/consoleiq-send <ACCOUNT>` afterwards.
+
+Follow `.cursorrules` and `TEAM_PLAYBOOK.md`. Use the sandbox account BU - EXAMPLE SANDBOX or a
+fictional demo account unless this workspace is approved for customer data.
+
+1. Run the `circuit_prompt` tool (consoleiq-cli MCP) with audience `internal` for the account.
+   If it returns no prompt, show the held-back records and their reasons, then stop.
+2. Run the `simulate` tool for the same account. Show the governed diff (old value vs new value)
+   and list every held-back record.
+3. Reuse the verified Circuit tab or open https://circuit.example.invalid/app/home?agent=00000000-0000-4000-8000-000000000000 in
+   `playwright-browser` (isolated browser). If Circuit asks for sign-in, ask the CSM to sign in
+   in that window and wait. Never type credentials. Because Circuit SSO drops query parameters and
+   lands on generic `/app/home` or the **MyAgent** tab, once signed in click the top-left
+   **Circuit** toggle if needed and re-navigate to
+   `https://circuit.example.invalid/app/home?agent=00000000-0000-4000-8000-000000000000`.
+4. Confirm the header is `Customer Success Assistant` and the URL contains
+   `agent=00000000-0000-4000-8000-000000000000`. That room is `customer_success_ai_assistant`.
+   A team space or a direct message is not it. If the check fails, stop.
+5. Paste the prompt into the message box without sending.
+6. Read the message box back and confirm it matches the prompt exactly (including whitespace).
+   If it does not match, clear it and stop.
+7. Stop. Tell the CSM: "Pasted for <ACCOUNT>. Review it in Circuit and press Send yourself, or
+   run /consoleiq-send <ACCOUNT> to have me send it."

@@ -1,0 +1,229 @@
+"""Pure-stdlib MCP (Model Context Protocol) server over stdio for Cursor and other MCP clients.
+
+Exposes read-only ConsoleIQ CLI commands as tools: ``brief``, ``circuit_prompt``, ``simulate``,
+and ``doctor``. No tool writes to CSConsole or Salesforce; ``circuit_prompt`` only returns text for
+a CSM to paste into Circuit Web and send themselves.
+
+Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout. Command output is captured so it never
+reaches the protocol stream.
+
+Run: ``consoleiq mcp-server`` or ``python -m csconsole_myagent.mcp_server``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import sys
+from collections.abc import Callable
+from typing import IO, Any
+
+from csconsole_myagent import __version__
+
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_NAME = "consoleiq-cli"
+
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
+METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+
+_ACCOUNT_PROP = {"type": "string", "description": "Staged account name (defaults to the most recently staged account)"}
+
+
+class _ParamError(ValueError):
+    pass
+
+
+def _string(args: dict[str, Any], key: str, default: str = "", choices: tuple[str, ...] = ()) -> str:
+    value = args.get(key, default)
+    if not isinstance(value, str):
+        raise _ParamError(f"'{key}' must be a string")
+    value = value.strip()
+    if choices and value not in choices:
+        raise _ParamError(f"'{key}' must be one of: {', '.join(choices)}")
+    return value
+
+
+def _with_account(argv: list[str], args: dict[str, Any]) -> list[str]:
+    account = _string(args, "account")
+    return [*argv, "--account", account] if account else argv
+
+
+def _brief_argv(args: dict[str, Any]) -> list[str]:
+    deck = _string(args, "deck_type", "tac", ("tac", "qbr", "manager", "renewal"))
+    if "audience" not in args:
+        return _with_account(["brief", "--json", "--deck-type", deck], args)
+    audience = _string(
+        args, "audience", "customer_safe", ("customer_meeting", "internal_leadership", "tac_escalation_sync", "customer_safe")
+    )
+    return _with_account(["brief", "--json", "--deck-type", deck, "--audience", audience], args)
+
+
+def _circuit_prompt_argv(args: dict[str, Any]) -> list[str]:
+    audience = _string(args, "audience", "internal", ("internal", "customer_meeting"))
+    return _with_account(["circuit-prompt", "--json", "--audience", audience], args)
+
+
+def _simulate_argv(args: dict[str, Any]) -> list[str]:
+    return _with_account(["simulate", "--json"], args)
+
+
+def _doctor_argv(args: dict[str, Any]) -> list[str]:
+    skip = args.get("skip_snowflake", True)
+    if not isinstance(skip, bool):
+        raise _ParamError("'skip_snowflake' must be a boolean")
+    return ["doctor", "--json", *(["--skip-snowflake"] if skip else [])]
+
+
+TOOLS: dict[str, dict[str, Any]] = {
+    "brief": {
+        "description": "Generate the MyAgent-ready brief (.md prompt, verified .json context, .xlsx raw data) for a staged account.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "account": _ACCOUNT_PROP,
+                "deck_type": {"type": "string", "enum": ["tac", "qbr", "manager", "renewal"]},
+                "audience": {
+                    "type": "string",
+                    "enum": ["customer_meeting", "internal_leadership", "tac_escalation_sync", "customer_safe"],
+                },
+            },
+            "additionalProperties": False,
+        },
+        "argv": _brief_argv,
+    },
+    "circuit_prompt": {
+        "description": (
+            "Return the validated Circuit Web write prompt for customer_success_ai_assistant. Text only: the CSM, "
+            "or the Cursor agent after explicit CSM confirmation, pastes it into Circuit Web and presses Send. "
+            "Records failing C360 pre-flight are listed, not sent."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "account": _ACCOUNT_PROP,
+                "audience": {"type": "string", "enum": ["internal", "customer_meeting"]},
+            },
+            "additionalProperties": False,
+        },
+        "argv": _circuit_prompt_argv,
+    },
+    "simulate": {
+        "description": "Run zero-network C360 pre-flight schema/taxonomy validation and write simulation for a staged account.",
+        "inputSchema": {"type": "object", "properties": {"account": _ACCOUNT_PROP}, "additionalProperties": False},
+        "argv": _simulate_argv,
+    },
+    "doctor": {
+        "description": "Run local ConsoleIQ diagnostics (Python, SQLite schema and permissions, MCP proxy, ports).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"skip_snowflake": {"type": "boolean", "description": "Skip the live Snowflake probe (default true)"}},
+            "additionalProperties": False,
+        },
+        "argv": _doctor_argv,
+    },
+}
+
+
+def run_cli(argv: list[str]) -> tuple[int, str, str]:
+    """Run ``consoleiq <argv>`` in-process and return (exit code, stdout, stderr)."""
+    from csconsole_myagent import cli
+
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = cli.main(argv)
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+    return int(code or 0), out.getvalue(), err.getvalue()
+
+
+def _call_tool(params: dict[str, Any]) -> dict[str, Any]:
+    name = params.get("name")
+    tool = TOOLS.get(name) if isinstance(name, str) else None
+    if tool is None:
+        raise _ParamError(f"Unknown tool: {name!r}")
+    args = params.get("arguments") or {}
+    if not isinstance(args, dict):
+        raise _ParamError("'arguments' must be an object")
+    allowed = set(tool["inputSchema"]["properties"])
+    extra = sorted(set(args) - allowed)
+    if extra:
+        raise _ParamError(f"Unknown argument(s) for {name}: {', '.join(extra)}")
+    if "execute" in tool:
+        return tool["execute"](args)
+    argv_builder: Callable[[dict[str, Any]], list[str]] = tool["argv"]
+    code, out, err = run_cli(argv_builder(args))
+    text = out.strip() or err.strip() or f"consoleiq exited with code {code}"
+    content = [{"type": "text", "text": text}]
+    if out.strip() and err.strip():
+        content.append({"type": "text", "text": err.strip()})
+    return {"content": content, "isError": code != 0}
+
+
+def _result(msg_id: Any, result: dict[str, Any]) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+
+def _error(msg_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
+
+
+def handle_message(msg: Any) -> dict[str, Any] | None:
+    """Handle one decoded JSON-RPC message; returns the response, or None for notifications."""
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
+        return _error(msg.get("id") if isinstance(msg, dict) else None, INVALID_REQUEST, "Invalid Request")
+    method = msg["method"]
+    is_notification = "id" not in msg
+    msg_id = msg.get("id")
+    params = msg.get("params") or {}
+    if is_notification:
+        return None
+    if not isinstance(params, dict):
+        return _error(msg_id, INVALID_PARAMS, "'params' must be an object")
+    if method == "initialize":
+        return _result(
+            msg_id,
+            {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": SERVER_NAME, "version": __version__},
+            },
+        )
+    if method == "ping":
+        return _result(msg_id, {})
+    if method == "tools/list":
+        tools = [{"name": n, "description": t["description"], "inputSchema": t["inputSchema"]} for n, t in TOOLS.items()]
+        return _result(msg_id, {"tools": tools})
+    if method == "tools/call":
+        try:
+            return _result(msg_id, _call_tool(params))
+        except _ParamError as exc:
+            return _error(msg_id, INVALID_PARAMS, str(exc))
+    return _error(msg_id, METHOD_NOT_FOUND, f"Method not found: {method}")
+
+
+def serve(stdin: IO[str] | None = None, stdout: IO[str] | None = None) -> int:
+    """Serve newline-delimited JSON-RPC until stdin closes."""
+    reader = stdin if stdin is not None else sys.stdin
+    writer = stdout if stdout is not None else sys.stdout
+    for raw in reader:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            response: dict[str, Any] | None = _error(None, PARSE_ERROR, "Parse error")
+        else:
+            response = handle_message(msg)
+        if response is not None:
+            writer.write(json.dumps(response) + "\n")
+            writer.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(serve())

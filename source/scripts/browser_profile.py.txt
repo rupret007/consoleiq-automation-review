@@ -1,0 +1,89 @@
+"""Launch the workspace's Playwright MCP in a dedicated browser, never default Chrome."""
+
+import argparse
+import os
+import shutil
+import sys
+from pathlib import Path
+
+PACKAGE = "@playwright/mcp@0.0.87"
+
+
+def private_directory(path: Path) -> Path:
+    if path.is_symlink():
+        raise RuntimeError("ConsoleIQ browser storage must not be a symlink.")
+    path.mkdir(mode=0o700, exist_ok=True)
+    if os.name == "posix":
+        if path.stat().st_uid != os.getuid():
+            raise RuntimeError("ConsoleIQ browser storage has a different owner.")
+        path.chmod(0o700)
+    return path
+
+
+def arguments(
+    home: Path, rehearsal: bool = False, port: int | None = None
+) -> list[str]:
+    args = ["-y", PACKAGE]
+    if rehearsal:
+        return [*args, "--isolated", "--headless"]
+    base = private_directory(home / ".csconsole-myagent")
+    profile = private_directory(base / "browser-profile")
+    output = private_directory(base / "browser-output")
+    if port is not None:
+        # Chrome writes this marker inside its own profile when launched with port 0.
+        marker = profile / "DevToolsActivePort"
+        if not 1 <= port <= 65535 or marker.is_symlink() or not marker.is_file():
+            raise RuntimeError(
+                "No matching dedicated ConsoleIQ browser. Check the profile and port."
+            )
+        import re
+
+        lines = marker.read_text().splitlines()
+        if (
+            len(lines) != 2
+            or lines[0] != str(port)
+            or not re.fullmatch(r"/devtools/browser/[a-fA-F0-9-]{36}", lines[1])
+        ):
+            raise RuntimeError(
+                "The debugging endpoint does not match the dedicated profile."
+            )
+        return [
+            *args,
+            "--cdp-endpoint",
+            f"ws://127.0.0.1:{port}{lines[1]}",
+            "--output-dir",
+            str(output),
+        ]
+    return [*args, "--user-data-dir", str(profile), "--output-dir", str(output)]
+
+
+def launch_command(home, *, rehearsal=False, port=None):
+    import json
+
+    args = arguments(home, rehearsal=rehearsal, port=port)
+    modules = Path(__file__).resolve().parents[1] / "node_modules"
+    manifest = modules / "@playwright/mcp/package.json"
+    if manifest.exists():
+        if json.loads(manifest.read_text())["version"] != PACKAGE.rsplit("@", 1)[1]:
+            raise RuntimeError("Unexpected Playwright MCP version. Run npm ci.")
+        return ["node", str(manifest.parent / "cli.js"), *args[2:]]
+    return ["npx", *args]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--remote-debugging-port",
+        type=int,
+        help="Only the port published by the dedicated profile",
+    )
+    args = parser.parse_args()
+    cmd = launch_command(Path.home(), port=args.remote_debugging_port)
+    executable = shutil.which(cmd[0])
+    if not executable:
+        sys.exit("Install Node and npx before enabling playwright-browser.")
+    os.execv(executable, [executable, *cmd[1:]])
+
+
+if __name__ == "__main__":
+    main()

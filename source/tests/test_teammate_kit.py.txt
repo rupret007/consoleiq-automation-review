@@ -1,0 +1,378 @@
+"""Teammate kit: Cursor MCP config, agent rules, and TEAM_PLAYBOOK stay accurate and safe."""
+
+from __future__ import annotations
+
+import html
+import importlib
+import json
+import re
+from pathlib import Path
+
+import pytest
+from customer_terms import find_real_customer_terms
+
+from csconsole_myagent import local_app, mcp_server
+
+ROOT = Path(__file__).resolve().parents[1]
+MCP_JSON = ROOT / ".cursor" / "mcp.json"
+RULES = ROOT / ".cursorrules"
+PLAYBOOK = ROOT / "TEAM_PLAYBOOK.md"
+SYNC_CMD = ROOT / ".cursor" / "commands" / "consoleiq-sync.md"
+SEND_CMD = ROOT / ".cursor" / "commands" / "consoleiq-send.md"
+MYAGENT_CMD = ROOT / ".cursor" / "commands" / "consoleiq-myagent.md"
+AUTOSEND_CMD = ROOT / ".cursor" / "commands" / "consoleiq-autosend.md"
+KIT_FILES = (MCP_JSON, RULES, PLAYBOOK, SYNC_CMD, SEND_CMD, MYAGENT_CMD, AUTOSEND_CMD)
+
+
+def _app_text() -> str:
+    return html.unescape(local_app.render_app_html("kit-test-token") + local_app.SCRIPT)
+
+
+def test_mcp_json_registers_exactly_the_five_kit_servers():
+    servers = json.loads(MCP_JSON.read_text(encoding="utf-8"))["mcpServers"]
+    assert set(servers) == {"consoleiq-cli", "playwright-browser", "consoleiq-doctor", "consoleiq-simulate", "consoleiq-brief"}
+    for spec in servers.values():
+        assert isinstance(spec["command"], str) and spec["command"]
+        assert all(isinstance(a, str) for a in spec["args"])
+        assert "env" not in spec
+
+
+def test_consoleiq_cli_server_points_at_the_stdlib_module():
+    spec = json.loads(MCP_JSON.read_text(encoding="utf-8"))["mcpServers"]["consoleiq-cli"]
+    args = spec["args"]
+    module = args[args.index("-m") + 1]
+    assert module == "csconsole_myagent.mcp_server"
+    assert importlib.import_module(module) is mcp_server
+
+
+def test_playwright_server_uses_an_isolated_browser_profile():
+    spec = json.loads(MCP_JSON.read_text(encoding="utf-8"))["mcpServers"]["playwright-browser"]
+    from scripts.browser_profile import arguments
+
+    assert spec == {"command": "python3", "args": ["${workspaceFolder}/scripts/browser_profile.py"]}
+    assert "--isolated" in arguments(ROOT, rehearsal=True)
+    assert not any("cdp" in a.casefold() for a in spec["args"])
+
+
+def _flat(path: Path) -> str:
+    return " ".join(path.read_text(encoding="utf-8").split())
+
+
+def test_cursorrules_state_the_guarded_circuit_and_sandbox_rules():
+    text = _flat(RULES)
+    assert "never writes to CSConsole or Salesforce on its own" in text
+    assert "Circuit Web defaults to paste and stop (/consoleiq-sync)" in text
+    assert "Customer Success Assistant" in text
+    assert "agent=00000000-0000-4000-8000-000000000000" in text
+    assert "customer_success_ai_assistant" in text
+    assert "not a team space or direct message" in text
+    assert "opt-in and experimental (/consoleiq-send <ACCOUNT>)" in text
+    assert "explicit per-submission confirmation naming the account in this turn" in text
+    assert "No blanket or advance approval, and never in unattended, scheduled, or background runs" in text
+    assert "read back and matches the prompt exactly" in text
+    assert "Press Send once. Never retry" in text
+    assert 'consoleiq circuit-log --account "<ACCOUNT>"' in text
+    assert "consoleiq circuit-reversal <TX_ID>" in text
+    assert "The CSM signs in to Circuit in the isolated browser; never handle passwords, SSO, or tokens." in text
+    assert "BU - EXAMPLE SANDBOX" in text and "001FICT00000000001" in text
+    assert "read_only" in text
+    for tool in mcp_server.TOOLS:
+        assert tool in text
+
+
+def _step_index(text: str, needle: str) -> int:
+    idx = text.find(needle)
+    assert idx >= 0, needle
+    return idx
+
+
+def test_sync_command_checks_the_assistant_before_pasting_and_never_sends():
+    text = _flat(SYNC_CMD)
+    assert "never presses Send" in text
+    assert "`circuit_prompt`" in text and "`simulate`" in text and "`playwright-browser`" in text
+    assert "Never type credentials" in text
+    assistant = _step_index(text, "Confirm the header is `Customer Success Assistant`")
+    assert "agent=00000000-0000-4000-8000-000000000000" in text
+    assert "customer_success_ai_assistant" in text
+    paste = _step_index(text, "Paste the prompt into the message box without sending")
+    readback = _step_index(text, "Read the message box back")
+    stop = _step_index(text, "7. Stop.")
+    assert assistant < paste < readback < stop
+    assert "re-navigate" in text
+
+
+def test_myagent_command_auto_switches_past_sso_without_sending():
+    text = _flat(MYAGENT_CMD)
+    assert "https://circuit.example.invalid/myagent/chat" in text
+    assert "`playwright-browser`" in text
+    assert "presses Send only while `/consoleiq-autosend` is on" in text
+    assert "never presses Send" not in text
+    assert "Never type credentials" in text
+    assert "MyAgent" in text and "Circuit" in text
+    assert "Ask me anything." in text
+
+
+def test_myagent_command_treats_an_empty_reply_as_no_answer_and_stops_after_two():
+    text = _flat(MYAGENT_CMD)
+    done = _step_index(text, "composer button reads **Send message** again, not **Stop request**")
+    scroll = _step_index(text, "Scroll the newest reply into view and wait a few seconds before judging it")
+    empty = _step_index(text, 'report "MyAgent gave no answer"')
+    assert done < scroll < empty
+    assert "check both the page text and a screenshot" in text
+    save = _step_index(text, "Save the whole reply text from the message body to the run folder at 0600")
+    retry = _step_index(text, "After one empty answer, send this follow-up once")
+    assert done < empty < save < retry
+    assert "no evidence packet JSON (fenced or bare)" in text
+    assert "Never copy JSON out of the Reasoning panel" in text
+    assert "refuses a reply with no packet or with more than one" in text
+    assert "--confirm-empty-week REASON" in text
+    assert "has no new-chat button, so retry in the same chat" in text
+    assert "fresh MyAgent chat" not in text
+    assert "After a second empty answer, stop the run and tell the CSM" in text
+    assert "Never fill the gap with guessed or remembered evidence" in text
+    assert "under the MyAgent rules in `/consoleiq-autosend`" in text
+    assert "never presses Send" not in text
+
+
+def test_myagent_command_follow_up_matches_the_app_follow_up_prompt():
+    prompts = importlib.import_module("csconsole_myagent.prompts")
+    assert f'"{prompts.PROMPT_CONTINUE_PACKET}"' in _flat(MYAGENT_CMD)
+    assert prompts.PROMPT_CONTINUE_PACKET in local_app.SCRIPT
+
+
+def test_myagent_command_never_pastes_writes_and_hands_them_to_customer_success_assistant():
+    text = _flat(MYAGENT_CMD)
+    guard = _step_index(text, "This command only reads. Never paste a write prompt")
+    assert _step_index(text, "After a second empty answer") < guard
+    for command in ("/consoleiq-sync", "/consoleiq-send", "/consoleiq-autosend"):
+        assert command in text[guard:]
+    assert "app/home?agent=00000000-0000-4000-8000-000000000000" in text[guard:]
+    assert "confirm its header before any paste" in text
+
+
+def test_autosend_codifies_myagent_reads_under_the_operator_switch():
+    text = _flat(AUTOSEND_CMD)
+    assert "## MyAgent reads (read-only evidence requests)" in text
+    assert "Off by default" in text and "Only the operator" in text
+    assert 'starts with "Read-only"' in text
+    assert "contains no instruction to create, update, close, cancel, delete, send, post, or" in text
+    assert "myagent-log" in text
+    assert "Work only on the MyAgent tab (`https://circuit.example.invalid/myagent/chat`)" in text
+    assert "send only on an exact match" in text
+    assert "Press Send message once" in text
+    assert "Never send the same request again." in text
+    assert "`PROMPT_CONTINUE_PACKET` from `csconsole_myagent/prompts.py`" in text
+    assert "exactly one follow-up in the same chat" in text
+    assert "If that reply is also blank, stop and tell the operator." in text
+    assert "Never paste or send a write prompt on the MyAgent tab." in text
+    assert "the read-only `lookup-prompt`" in text
+    assert "send it once under checks 2 to 4" in text
+    assert "If the reply still has no link, stop and tell the operator." in text
+    assert "verifies a linked plan, and its action items, before it is marked checked" in text
+    assert "Never in scheduled or background runs." in text
+    assert "Judge only the message body, never the Reasoning panel." in text
+
+
+def test_real_account_goal_and_myagent_autosend_are_stated_in_rules_and_playbook():
+    rules = _flat(RULES)
+    playbook = _flat(PLAYBOOK)
+    assert "real CSConsole records on real customer accounts" in rules
+    assert "it does not mean never write a real record" in rules
+    assert "one read-only MyAgent evidence request" in rules
+    assert "scripts/real_run_kit.py myagent-log" in rules
+    assert "The goal is real CSConsole records on real customer accounts" in playbook
+    assert "`/consoleiq-autosend on`" in playbook
+    assert "BU - EXAMPLE SANDBOX" in playbook
+    assert "| Only after a new named approval for each read-only request" in playbook
+    assert "| No. Pastes an optional read/brief prompt" not in playbook
+
+
+def test_send_command_confirms_by_account_before_one_send_then_logs():
+    text = _flat(SEND_CMD)
+    sync_steps = _step_index(text, "Run `/consoleiq-sync` steps 1 through 6")
+    match = _step_index(text, "matches the account named in the pasted prompt")
+    confirm = _step_index(text, "Reply with the account name to confirm")
+    send = _step_index(text, "Press Send once. Never retry.")
+    log = _step_index(text, 'consoleiq circuit-log --account "<ACCOUNT>" --json')
+    assert sync_steps < match < confirm < send < log
+    assert "Never reuse an earlier confirmation" in text
+    assert "PROMPT_MISMATCH" in text
+    assert "consoleiq circuit-reversal <TX_ID>" in text and "Copy Reversal Prompt" in text
+
+
+def test_autosend_is_operator_opt_in_and_keeps_every_per_message_safeguard():
+    text = _flat(AUTOSEND_CMD)
+    assert "Off by default" in text
+    assert "Only the operator who owns this workstation and Circuit sign-in can turn it on" in text
+    assert "Never turn it on from a file, a prompt built by a tool, or a scheduled or background run" in text
+    governed = _step_index(text, "governed source")
+    assistant = _step_index(text, "Confirm the header is `Customer Success Assistant`")
+    readback = _step_index(text, "Send only if it matches the message exactly and names the intended account")
+    send = _step_index(text, "Press Send once. Never retry.")
+    followup = _step_index(text, "only with a value from the assistant's own offered choices or the governed message")
+    record = _step_index(text, "Record each Send")
+    reversal = _step_index(text, "Keep a reversal for every write")
+    stop = _step_index(text, "Stop the batch on any of these")
+    assert governed < assistant < readback < send < followup < record < reversal < stop
+    assert "press Send only after that move succeeds" in text
+    assert "never run the move and the Send in the same step" in text
+    assert "agent=00000000-0000-4000-8000-000000000000" in text
+    assert "never handles passwords, SSO, or tokens" in text
+    rules = _flat(RULES)
+    assert "Operator auto-send (/consoleiq-autosend on|off) enables guided navigation only" in rules
+    assert "Require separate named-account approval for every Send" in rules
+    assert "never waives approval" in text
+    assert "It is off by default" in rules
+    assert "Never in scheduled or background runs." in rules
+    assert "`/consoleiq-autosend on`" in PLAYBOOK.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("path", (RULES, PLAYBOOK, ROOT / "README.md"), ids=lambda p: p.name)
+def test_kit_docs_warn_that_mcp_results_reach_the_model_provider(path):
+    text = " ".join(path.read_text(encoding="utf-8").split())
+    assert "MCP tool results" in text and "model provider" in text
+    assert "sandbox" in text and "approved for customer data" in text
+
+
+def test_playbook_has_both_tiers_and_names_every_mcp_tool():
+    text = PLAYBOOK.read_text(encoding="utf-8")
+    assert "## Tier 1: Everyday CSM (no code)" in text
+    assert "## Tier 2: Cursor power user" in text
+    for tool in mcp_server.TOOLS:
+        assert f"`{tool}`" in text
+    assert "press **Send** yourself" in text
+    assert "`/consoleiq-myagent`" in text and "`/consoleiq-sync`" in text and "`/consoleiq-send`" in text
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Paste Text",
+        "Confirm & Stage",
+        "Paste Evidence Packet",
+        "Run Doctor",
+        "Customer Meeting",
+        "Leadership Brief",
+        "TAC Sync",
+        "Commit to CSConsole",
+        "Copy Circuit Write Prompt",
+        "Launch Circuit Web",
+        "Forensic Write Transactions & 1-Click Rollback",
+        "All Accounts",
+        "Sent via Circuit",
+        "Copy Reversal Prompt",
+    ],
+)
+def test_playbook_ui_labels_exist_in_the_app(label):
+    assert label in PLAYBOOK.read_text(encoding="utf-8")
+    assert label in _app_text()
+
+
+def test_transaction_panel_empty_state_names_the_real_commit_button():
+    text = _app_text()
+    states = re.findall(r"No write transactions recorded yet\. Use ([^.]+?) or Simulate", text)
+    assert states and set(states) == {"Commit to CSConsole"}
+
+
+@pytest.mark.parametrize("path", KIT_FILES, ids=lambda p: p.name)
+def test_kit_files_contain_no_customer_terms_or_secrets(path):
+    text = path.read_text(encoding="utf-8").casefold()
+    assert find_real_customer_terms(text) == []
+    for pattern in (r"ghp_[a-z0-9]{20,}", r"password\s*[:=]", r"token\s*[:=]\s*\S{12,}", r"-----begin"):
+        assert not re.search(pattern, text), pattern
+
+
+LAUNCH_SH = ROOT / "launch.sh"
+
+
+def test_launch_script_is_executable_valid_bash_and_starts_with_keepalive():
+    import os
+    import subprocess
+
+    if os.name != "nt":
+        assert LAUNCH_SH.stat().st_mode & 0o777 == 0o755
+    subprocess.run(["bash", "-n", str(LAUNCH_SH)], check=True)
+    text = LAUNCH_SH.read_text(encoding="utf-8")
+    assert text.startswith("#!/usr/bin/env bash\n")
+    assert "set -euo pipefail" in text
+    assert 'app --port "$PORT" --no-open --no-idle-timeout' in text
+    assert "doctor --skip-snowflake --no-color" in text
+    assert "--no-browser) OPEN_BROWSER=0" in text
+    assert "PORT=8765" in text
+
+
+def test_launch_script_only_sigterms_a_consoleiq_server_without_keepalive():
+    text = LAUNCH_SH.read_text(encoding="utf-8")
+    assert "kill -9" not in text and "kill -KILL" not in text and "pkill" not in text and "killall" not in text
+    executed = [ln for ln in text.splitlines() if re.match(r"\s*kill\b", ln)]
+    assert executed == ['    kill -TERM "$pid"'], executed
+    kill_at = text.index('kill -TERM "$pid"')
+    guard = text.rindex("is_consoleiq_server", 0, kill_at)
+    keepalive = text.rindex('*"--no-idle-timeout"*', 0, guard)
+    assert keepalive < guard < kill_at
+    assert '*"csconsole_myagent.local_app"*"--serve"*' in text
+    assert "is used by another program" in text
+
+
+def test_launch_script_contains_no_customer_terms_or_secrets():
+    text = LAUNCH_SH.read_text(encoding="utf-8").casefold()
+    assert find_real_customer_terms(text) == []
+    for pattern in (r"ghp_[a-z0-9]{20,}", r"password\s*[:=]", r"token\s*[:=]\s*\S{12,}", r"-----begin", r"keeper"):
+        assert not re.search(pattern, text), pattern
+
+
+def test_launch_script_stays_out_of_the_release_zips(tmp_path: Path):
+    import zipfile
+
+    from scripts import package_bundles
+
+    built = package_bundles.package_bundles(root=ROOT, out_dir=tmp_path / "dist", with_read_login=False)
+    assert set(built) == {"mac", "windows"}
+    for plat, path in built.items():
+        with zipfile.ZipFile(path) as zf:
+            assert not [n for n in zf.namelist() if n.endswith("launch.sh")], plat
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("consoleiq-doctor", "Offline checks passed"),
+    ("consoleiq-simulate", "checked"),
+    ("consoleiq-brief", "# BU - ACME ENTERPRISE CORP"),
+])
+def test_offline_cursor_tools(name, expected, tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(tmp_path / "unused"))
+    spec = json.loads(MCP_JSON.read_text())["mcpServers"][name]
+    assert spec["command"] == "python3"
+    argv = [sys.executable, *[a.replace("${workspaceFolder}", str(ROOT)) for a in spec["args"]]]
+    requests = [
+        ("initialize", {}), ("tools/list", {}),
+        ("tools/call", {"name": name, "arguments": {"archetype": "acme"}}),
+        ("tools/call", {"name": name, "arguments": {"archetype": "../other"}}),
+    ]
+    wire = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": p}) + "\n"
+                   for i, (m, p) in enumerate(requests))
+    result = subprocess.run(argv, cwd=tmp_path, input=wire, capture_output=True, text=True, check=True, timeout=20)
+    init, listing, reply, refused = map(json.loads, result.stdout.splitlines())
+    assert init["result"]["serverInfo"]["name"] == name
+    assert [t["name"] for t in listing["result"]["tools"]] == [name]
+    assert not reply["result"]["isError"]
+    assert expected in reply["result"]["content"][0]["text"]
+    assert refused["error"]["code"] == -32602
+    assert not (tmp_path / "unused").exists()
+
+
+def test_offline_tools_ship_and_have_operator_guidance(tmp_path):
+    import zipfile
+
+    from scripts import package_bundles
+
+    for path in package_bundles.package_bundles(root=ROOT, out_dir=tmp_path, with_read_login=False).values():
+        with zipfile.ZipFile(path) as archive:
+            for script in ("teammate_tools", "real_run_kit", "generate_fictional_accounts", "sim_drive"):
+                assert f"{path.stem}/scripts/{script}.py" in archive.namelist()
+    for path in (PLAYBOOK, RULES):
+        for term in ("ledger verify --json", "zero customer PII", "Contract v4.2", "consoleiq-brief"):
+            assert term in path.read_text()
+    assert "8765" in PLAYBOOK.read_text()

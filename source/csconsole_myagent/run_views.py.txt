@@ -1,0 +1,478 @@
+"""Read-only views of real-run kit folders for the local app's Run Cockpit.
+
+Every function here reads files and returns plain dicts. Nothing writes, stages, sends, or calls the
+network. Run folders are addressed by folder name only; a name never becomes an arbitrary path.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from csconsole_myagent import audit
+from csconsole_myagent.briefing import circuit_prompt_hash
+from csconsole_myagent.ledger_verify import sha256_text
+from csconsole_myagent.prompt_examples import CIRCUIT_PULSE_TEMPLATE
+from csconsole_myagent.validator import (
+    PULSE_CATEGORIES,
+    PULSE_COLORS,
+    VALID_CISCO_PRODUCTS,
+    validate_customer_pulse,
+)
+
+RUN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+MAX_RUNS = 200
+MAX_MESSAGES = 500
+MAX_JSON_BYTES = 8 * 1024 * 1024
+MAX_PULSE_COMMENT = 255
+
+
+class RunViewError(ValueError):
+    """A request the views refuse: bad run name, missing folder, or unreadable file."""
+
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def runs_root() -> Path:
+    """Where the kit keeps real runs; under CS_CONSOLE_MCP_HOME when set (tests and demos)."""
+    override = (os.environ.get("CS_CONSOLE_MCP_HOME") or "").strip()
+    if override:
+        return Path(override).expanduser() / "runs"
+    return Path.home() / ".csconsole-myagent" / "runs"
+
+
+def resolve_run(name: str, root: Path | None = None) -> Path:
+    root = runs_root() if root is None else root
+    name = str(name or "")
+    if not RUN_NAME_RE.fullmatch(name) or ".." in name:
+        raise RunViewError("run name must be a folder name of letters, digits, '.', '-' or '_'")
+    candidate = root / name
+    if candidate.is_symlink() or not candidate.is_dir():
+        raise RunViewError("run folder not found", status=404)
+    if candidate.resolve().parent != root.resolve():
+        raise RunViewError("run folder not found", status=404)
+    for child in ("ledger.jsonl", "ledger.head", "checks", "decisions", "messages", "baseline"):
+        if (candidate / child).is_symlink():
+            raise RunViewError("Linked files and folders cannot be reviewed.", status=400)
+    return candidate
+
+
+def _load(path: Path) -> Any:
+    if path.stat().st_size > MAX_JSON_BYTES:
+        raise RunViewError(f"{path.name} is too large to show")
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RunViewError(f"{path.parent.name}/{path.name} is not valid JSON") from exc
+
+
+def _json_files(folder: Path) -> list[Path]:
+    if not folder.is_dir():
+        return []
+    return sorted(p for p in folder.iterdir() if p.suffix == ".json" and p.is_file() and not p.is_symlink())
+
+
+def _accounts(run: Path, *, checks_only: bool = False) -> list[str]:
+    names: set[str] = set()
+    sources = _json_files(run / "checks")
+    if not checks_only:
+        sources.extend(_json_files(run / "baseline"))
+    for path in sources:
+        try:
+            data = _load(path)
+        except RunViewError:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("account"), str):
+            names.add(data["account"])
+    return sorted(names)
+
+
+def _ledger_accounts(entries: list[dict[str, Any]]) -> list[str]:
+    return sorted({e["account"] for e in entries if isinstance(e.get("account"), str)})
+
+
+def _run_summary(run: Path, updated: int) -> dict[str, Any]:
+    row = {
+        "name": run.name,
+        "updated": datetime.fromtimestamp(updated / 1e9).astimezone().isoformat(timespec="seconds"),
+        "accounts": [], "ledger_accounts": [], "entries": 0, "messages": 0, "blocking": 0, "ok": False,
+    }
+    try:
+        resolve_run(run.name, run.parent)
+        chain, entries = audit.verified_snapshot(run)
+        row.update(entries=chain["entries"], messages=chain["messages"], ok=chain["ok"])
+        if chain["ok"]:
+            row["blocking"] = len(chain["blocking"])
+            # Ledger names are searchable, but only baseline/check accounts can draft a Pulse.
+            row["ledger_accounts"] = _ledger_accounts(entries)
+        row["accounts"] = _accounts(run)
+    except (RunViewError, OSError, RecursionError, ValueError):
+        # Isolate a single unreadable folder. Never publish its inferred blocker count.
+        row.update(ok=False, blocking=0, ledger_accounts=[])
+    return row
+
+
+def _ledger_stamp(path: str) -> tuple[int, ...]:
+    """Cheap change signal only. Never use these metadata to authorize a review."""
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except OSError as exc:
+        return (exc.errno or -1,)
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _directory_snapshot(root: Path) -> tuple[list[tuple[int, str]], str]:
+    folders: list[tuple[int, str]] = []
+    if root.is_dir():
+        with os.scandir(root) as children:
+            for child in children:
+                if not RUN_NAME_RE.fullmatch(child.name) or ".." in child.name:
+                    continue
+                try:
+                    info = child.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    folders.append((info.st_mtime_ns, child.name))
+    folders.sort(key=lambda pair: (-pair[0], pair[1]))
+    # Appending to a ledger or rewriting its head need not change the folder time.
+    stamps = []
+    base = os.path.join(root, "")
+    for _, name in folders:
+        prefix = base + name + os.sep
+        stamps.append((_ledger_stamp(prefix + "ledger.jsonl"), _ledger_stamp(prefix + "ledger.head")))
+    return folders, sha256_text(json.dumps([str(root), folders, stamps]))
+
+
+def list_runs(
+    root: Path | None = None, *, limit: int = MAX_RUNS, offset: int = 0, snapshot: str = "",
+) -> dict[str, Any]:
+    """Bound ledger reads per request. The token detects changes, never integrity."""
+    if type(limit) is not int or not 1 <= limit <= MAX_RUNS or type(offset) is not int or offset < 0:
+        raise RunViewError(f"Use a nonnegative offset and a batch size between 1 and {MAX_RUNS}.")
+    if not isinstance(snapshot, str) or (offset or snapshot) and not re.fullmatch(r"[0-9a-f]{64}", snapshot):
+        raise RunViewError("Continue with the folder snapshot from the first batch.")
+    root = runs_root() if root is None else root
+    result = {"ok": True, "root": str(root), "runs": []}
+    folders, current = _directory_snapshot(root)
+    changed = "The folder list or a ledger changed. Refresh to scan again."
+    if snapshot and snapshot != current:
+        raise RunViewError(changed, status=409)
+    if folders:
+        result.update(total=len(folders), snapshot=current)
+        result["runs"] = [_run_summary(root / name, stamp) for stamp, name in folders[offset:offset + limit]]
+        # A change while verifying the last batch has no next request to catch it.
+        if offset + limit >= len(folders) and _directory_snapshot(root)[1] != current:
+            raise RunViewError(changed, status=409)
+    return result
+
+
+def ledger_view(
+    name: str, root: Path | None = None, *, query: str = "", state: str = "", kind: str = "",
+    message_id: str = "", page: int = 1, limit: int = MAX_MESSAGES,
+) -> dict[str, Any]:
+    """Search one verified snapshot before paging. Chain counts always cover the entire run."""
+    for value in (query, state, kind, message_id):
+        if not isinstance(value, str) or len(value) > 256:
+            raise RunViewError("Ledger filters must be text up to 256 characters.")
+    if type(page) is not int or page < 1 or type(limit) is not int or not 1 <= limit <= MAX_MESSAGES:
+        raise RunViewError(f"Use a positive page number and a page size between 1 and {MAX_MESSAGES}.")
+    needle = query.strip().casefold()
+    run = resolve_run(name, root)
+    chain, entries = audit.verified_snapshot(run)
+    messages: dict[str, dict[str, Any]] = {}
+    milestones = []
+    for e in entries:
+        if "event" in e:
+            milestones.append({"n": e.get("n"), "hash": e.get("hash", ""), "at": e.get("at", ""), "event": e.get("event", ""), "account": e.get("account", ""), "note": e.get("note", "")})
+            continue
+        mid = str(e.get("id") or "")
+        row = messages.setdefault(
+            mid, {"id": mid, "kind": e.get("kind", ""), "account": e.get("account", ""), "record_id": "", "timeline": []}
+        )
+        if e.get("pulse_key") and chain["ok"]:
+            row["pulse_period"] = e["pulse_key"][2]
+        if e.get("record_id"):
+            row["record_id"] = e["record_id"]
+        row["timeline"].append({"n": e.get("n"), "hash": e.get("hash", ""), "at": e.get("at", ""), "to": e.get("to", ""), "note": e.get("note", "")})
+    actions = {step["id"]: step["action"] for step in audit.reconciliation_steps(chain, entries)}
+    states: Counter[str] = Counter()
+    kinds: Counter[str] = Counter()
+    matches = []
+    for row in messages.values():
+        row["state"] = str(row["timeline"][-1]["to"])
+        row["kind"] = str(row["kind"])
+        row["link_status"] = ("Linked" if row["record_id"] else "Unlinked") if chain["ok"] else "Unverified"
+        if row.get("pulse_period"):
+            row["link_status"] = "Pulse matched · " + row["pulse_period"]
+        row["guidance"] = actions.get(row["id"], "")
+        row["blocking"] = row["id"] in actions
+        states[row["state"]] += 1
+        kinds[row["kind"]] += 1
+        if message_id and row["id"] != message_id:
+            continue
+        if state == "blocking":
+            if not row["blocking"]:
+                continue
+        elif state and row["state"] != state:
+            continue
+        if kind and row["kind"] != kind:
+            continue
+        if needle:
+            fields = [row["id"], row["account"], row["record_id"]]
+            fields.extend(step["hash"] for step in row["timeline"])
+            if not any(needle in str(value).casefold() for value in fields):
+                continue
+        matches.append(row)
+    pages = max(1, (len(matches) + limit - 1) // limit)
+    page = min(page, pages)
+    start = (page - 1) * limit
+    return {
+        "ok": True,
+        "run": run.name,
+        "ledger_accounts": _ledger_accounts(entries) if chain["ok"] else [],
+        "chain": {k: chain[k] for k in ("ok", "entries", "messages", "blocking", "tip", "problems")},
+        "messages": matches[start:start + limit],
+        "truncated": len(matches) > limit,
+        "matched": len(matches),
+        "page": page,
+        "pages": pages,
+        "states": dict(sorted(states.items())),
+        "kinds": dict(sorted(kinds.items())),
+        "milestones": milestones,
+    }
+
+
+def barrier_matrix(name: str, root: Path | None = None) -> dict[str, Any]:
+    """Packet candidates against barrier decisions, with the gate result and ledger state for each."""
+    run = resolve_run(name, root)
+    chain, entries = audit.verified_snapshot(run)
+    states = chain["states"] if chain["ok"] else {}
+    staged = {str(e.get("id")): e for e in entries if e.get("to") == "staged"} if chain["ok"] else {}
+    windows = []
+    checks = {p.name: p for p in _json_files(run / "checks")}
+    reviews = {p.name: p for p in _json_files(run / "decisions")}
+    for filename in sorted(checks.keys() | reviews.keys()):
+        decisions = _load(reviews[filename]) if filename in reviews else {}
+        if not isinstance(decisions, dict):
+            continue
+        check = _load(checks[filename]) if filename in checks else {}
+        if not isinstance(check, dict):
+            raise RunViewError("Expected a packet check object")
+        window = check.get("window") or {}
+        messages_file = run / "messages" / filename
+        packet = _load(messages_file) if messages_file.is_file() and not messages_file.is_symlink() else {}
+        if not isinstance(packet, dict) or not isinstance(packet.get("messages", []), list):
+            raise RunViewError("Expected a prepared message list")
+        references = _barrier_references(check, decisions, packet, staged)
+        by_candidate = {str(d.get("candidate_id") or ""): d for d in decisions.get("decisions", []) if isinstance(d, dict)}
+        rows = []
+        seen: set[str] = set()
+        for cand in check.get("candidates", []):
+            cid = str(cand.get("id") or "")
+            seen.add(cid)
+            rows.append(_matrix_row(cand, by_candidate.get(cid), references, states))
+        for cid, decision in by_candidate.items():
+            if cid not in seen:
+                rows.append(_matrix_row({"id": cid}, decision, references, states))
+        windows.append(
+            {
+                "account": decisions.get("account", check.get("account", "")),
+                "window_start": decisions.get("window_start", window.get("start", "")),
+                "window_end": decisions.get("window_end", window.get("end", "")),
+                "no_barriers": bool(decisions.get("no_barriers")),
+                "rows": rows,
+                "evaluated_srs": [
+                    {key: case.get(key, "") for key in ("sr_number", "severity", "case_subject")}
+                    for case in check.get("cases", []) if isinstance(case, dict)
+                ],
+                "excluded_issues": check.get("excluded_issues", []),
+            }
+        )
+    return {"ok": True, "run": run.name, "ledger_verified": chain["ok"], "ledger_tip": chain["tip"], "windows": windows}
+
+
+def _barrier_references(
+    check: dict[str, Any], decisions: dict[str, Any], packet: dict[str, Any], staged: dict[str, dict[str, Any]]
+) -> dict[str, str]:
+    """Join by the full recorded identity. An empty value marks conflicting evidence."""
+    if not decisions or not packet:
+        return {}
+    account = check.get("account")
+    window = check.get("window") or {}
+    start, end = window.get("start"), window.get("end")
+    body = {key: value for key, value in decisions.items() if key != "sha256"}
+    digest = sha256_text(json.dumps(body, sort_keys=True, ensure_ascii=False))
+    report = packet.get("report") or {}
+    receipt = report.get("barrier_decisions") if isinstance(report, dict) else None
+    consistent = (
+        account and start and end and check.get("account_key")
+        and isinstance(receipt, dict) and digest == receipt.get("sha256") == decisions.get("sha256")
+        and all((obj.get("account"), obj.get("window_start"), obj.get("window_end")) == (account, start, end)
+                for obj in (packet, decisions))
+    )
+    refs = {}
+    for msg in packet.get("messages", []):
+        if not isinstance(msg, dict):
+            continue
+        mid = str(msg.get("id") or "")
+        bid = mid.partition("@")[0]
+        entry = staged.get(mid)
+        valid = (
+            consistent and bid not in refs and mid == f"{bid}@{check['account_key']}@{start}@{end}"
+            and msg.get("account") == account and msg.get("window_start") == start
+            and msg.get("kind") == "barrier" and isinstance(msg.get("text"), str)
+            and circuit_prompt_hash(msg["text"]) == msg.get("sha256")
+            and (entry is None or (
+                entry.get("account") == account and entry.get("kind") == "barrier"
+                and entry.get("window_start") == start and entry.get("sha256") == msg["sha256"]
+            ))
+        )
+        refs[bid] = mid if valid else ""
+    return refs
+
+
+def _matrix_row(cand: dict[str, Any], decision: dict[str, Any] | None, references: dict[str, str], states: dict[str, str]) -> dict[str, Any]:
+    verdict = str(decision.get("decision", "")) if decision else ""
+    bid = str(decision.get("id", "")) if decision else ""
+    message_id = references.get(bid, "") if bid and verdict == "approve" else ""
+    if not decision:
+        gate = "no decision recorded"
+    elif verdict == "exclude":
+        gate = "excluded, nothing staged"
+    elif bid in references and not message_id:
+        gate = "Unable to verify the prepared message"
+    elif message_id:
+        gate = "passed the gate; message prepared"
+    else:
+        gate = "approved but no message prepared"
+    return {
+        "candidate_id": str(cand.get("id") or ""),
+        "title": str(cand.get("title") or ""),
+        "suggested_reason": str(cand.get("suggested_reason") or ""),
+        "linked_sr_numbers": [str(s) for s in cand.get("linked_sr_numbers") or []],
+        "already_covered": bool(cand.get("already_covered")),
+        "existing_barrier_id": str(cand.get("existing_barrier_id") or ""),
+        "barrier_id": bid,
+        "decision": verdict or "undecided",
+        "basis": str(decision.get("basis", "")) if decision else "",
+        "gate": gate,
+        "message_id": message_id,
+        "ledger_state": states.get(message_id, "") if message_id else "",
+    }
+
+
+def _baseline_products(run: Path, account: str) -> list[str] | None:
+    """An empty list is a known account with no ownership list. None means no matching baseline."""
+    found = None
+    for path in _json_files(run / "baseline"):
+        data = _load(path)
+        if not isinstance(data, dict) or data.get("account") != account:
+            continue
+        products = data.get("owned_products", [])
+        if not isinstance(products, list) or not all(isinstance(item, str) and item.strip() for item in products):
+            raise RunViewError("The baseline's owned products must be a list of product names. Check the baseline.")
+        current = sorted(set(products))
+        if found is not None and current != found:
+            raise RunViewError("The account's product lists conflict. Check the baselines before copying.")
+        found = current
+    return found
+
+
+def owned_products(name: str, account: str, root: Path | None = None) -> list[str]:
+    return _baseline_products(resolve_run(name, root), account) or []
+
+
+def pulse_draft(body: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
+    """Validate pulse fields and return the kit-format text to copy. There is no send path."""
+    account = " ".join(str(body.get("account") or "").split())
+    if '"' in account or any(ord(ch) < 32 for ch in account):
+        message = "The account name has characters a pulse prompt cannot carry."
+        return {"ok": False, "errors": [message], "message": message, "text": "", "sent": False}
+    run_name = str(body.get("run") or "")
+    owned: list[str] = []
+    if run_name and account:
+        run = resolve_run(run_name, root)
+        baseline = _baseline_products(run, account)
+        if baseline is None and account not in _accounts(run, checks_only=True):
+            message = "This account is no longer listed in this run. Refresh the run to check its accounts."
+            return {"ok": False, "errors": [message], "message": message, "text": "", "sent": False}
+        owned = baseline or []
+    products = owned or sorted(VALID_CISCO_PRODUCTS)
+    options = {
+        "colors": list(PULSE_COLORS),
+        "categories": list(PULSE_CATEGORIES),
+        "products": products,
+        "products_from_baseline": bool(owned),
+        "run": run_name,
+        "account": account,
+        "max_comment": MAX_PULSE_COMMENT,
+    }
+    color = str(body.get("color") or "")
+    category = str(body.get("category") or "")
+    product = str(body.get("product") or "")
+    comment = str(body.get("comment") or "")
+    if not any((color, category, product, comment)):
+        return {"ok": False, "options_only": True, "options": options, "errors": [], "text": ""}
+    errors: list[str] = []
+    if not account:
+        errors.append("Choose an account.")
+    report = validate_customer_pulse({"color": color, "category": category, "product": product, "comment": comment})
+    errors += [e.message for e in report.errors]
+    failed = {e.field for e in report.errors}
+    # The validator accepts aliases such as "amber"; the prompt carries only the exact CSConsole value.
+    if "color" not in failed and color not in PULSE_COLORS:
+        errors.append(f"Color must be exactly one of {', '.join(PULSE_COLORS)}.")
+    if "category" not in failed and category not in PULSE_CATEGORIES:
+        errors.append(f"Category must be exactly one of {', '.join(PULSE_CATEGORIES)}.")
+    if "product" not in failed and not owned and product not in VALID_CISCO_PRODUCTS:
+        errors.append("Product must be chosen exactly as listed.")
+    if owned and product and product not in owned:
+        errors.append(f"{product} is not in this BU's owned products from the baseline.")
+    clean = " ".join(comment.split())
+    text = ""
+    if not errors:
+        text = CIRCUIT_PULSE_TEMPLATE.format(
+            account=account, id_clause="", color=color, category=category, product=product, comment=clean
+        )
+    return {
+        "ok": not errors,
+        "options": options,
+        "errors": errors,
+        "text": text,
+        "length": len(comment),
+        "remaining": MAX_PULSE_COMMENT - len(comment),
+        "sent": False,
+    }
+
+
+def reconcile_plan(name: str, mid: str, tip: str, root: Path | None = None) -> dict[str, Any]:
+    """Generate a one-plan lookup without modifying the run or opening a browser."""
+    from csconsole_myagent.ledger_verify import KitError
+
+    run = resolve_run(name, root)
+    chain, entries = audit.verified_snapshot(run)
+    if not chain["ok"] or not tip or chain["tip"] != tip:
+        raise RunViewError("Ledger changed or unverified. Refresh before reconciliation.", 409)
+
+    def find(key):
+        hits = [m for path in _json_files(run / "messages")
+                for m in _load(path)["messages"] if m["id"] == key]
+        if len(hits) != 1:
+            raise RunViewError("Expected one matching staged message.")
+        return hits[0]
+
+    try:
+        from scripts.real_run_kit import lookup_text
+
+        return {"ok": True, "prompt": lookup_text(entries, mid, find)}
+    except (ImportError, KitError, KeyError, TypeError, ValueError, AttributeError):
+        raise RunViewError("Cannot prepare a verified lookup. Check the kit and staged plan.") from None

@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""Generate fictional enterprise accounts for the real-run kit: baselines, v4.2 packets, approvals.
+
+Five archetypes, every name and number invented:
+
+* ACME ENTERPRISE CORP         healthy enterprise: steady cadence, one TAC barrier, Green pulse
+* CYBERDYNE SYSTEMS GLOBAL     Sev 1/2 crisis: defect-linked cases, three barriers, Red pulse
+* INITECH FINANCIAL LLC        sparse new customer: one touch, no cases, no barriers, Green pulse
+* METROPOLIS HEALTH ALLIANCE   heavy backlog: 60 existing plans (more than one lookup page), a
+                               candidate already open in CSConsole (excluded), Yellow pulse
+* GLOBEX INDUSTRIAL SOLUTIONS  adversarial text: accents, curly quotes, dashes, fields at their
+                               limits (80-character names, 255-character pulse comment)
+
+Each account folder holds ``packet.json`` (a judged Contract v4.2 evidence packet),
+``baseline.json`` (the kit's baseline shape) plus the same lists as ``plans.json``,
+``barriers.json``, ``pulses.json``, ``owned_products.json``, and ``templates.json``,
+``approved.json`` (passes ``prepare``), ``pulse.json`` (the approved pulse and its governed
+line), and ``expected.json`` (message counts the harnesses assert). ``manifest.json`` lists them.
+
+Output is deterministic for a seed. Standard library only; nothing is sent anywhere.
+
+Usage:
+    uv run python scripts/generate_fictional_accounts.py --out /tmp/fictional [--seed 1226] \
+        [--per-archetype 1] [--window-start 2026-11-30] [--window-end 2026-12-13]
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import random
+import string
+import sys
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+CSM = "Pat Example"
+TEMPLATES = ["Adoption - General", "Technical Support Oversight"]
+TAC_REASON = "TAC Support Case Needed Or Pending TAC Case"
+BUG_REASON = "Pending Known Product Bug Resolution"
+GUIDANCE_REASON = "Adoption Guidance Needed"
+INFRA_REASON = "Customer's Infrastructure Not Ready"
+
+ARCHETYPES: dict[str, dict[str, Any]] = {
+    "acme": {
+        "sector": "Retail / Contact Center",
+        "initiative": "store returns queue migration",
+        "account": "BU - ACME ENTERPRISE CORP",
+        "customer": "Acme Enterprise",
+        "contact": "Riley Chen",
+        "products": ["Webex Calling", "Webex Contact Center", "Duo"],
+        "touches": 6,
+        "cases": [("Severity 3", 30, ""), ("Severity 4", 3, "")],
+        "candidates": [(TAC_REASON, [0]), (GUIDANCE_REASON, [])],
+        "baseline_plans": 4,
+        "baseline_barriers": 1,
+        "pulse": ("Green", "Adoption", "Steady weekly cadence; calling rollout on schedule and the open TAC case has a fix date."),
+    },
+    "cyberdyne": {
+        "sector": "Large Enterprise Financial",
+        "initiative": "branch routing continuity",
+        "account": "BU - CYBERDYNE SYSTEMS GLOBAL",
+        "customer": "Cyberdyne Systems",
+        "contact": "Morgan Diaz",
+        "products": ["Webex Contact Center", "Cloud Contact Center", "Webex Calling"],
+        "touches": 8,
+        "cases": [("Severity 1", 6, "CSCwz10001"), ("Severity 2", 12, ""), ("Severity 2", 20, "CSCwz10002"), ("Severity 3", 2, "")],
+        "candidates": [(TAC_REASON, [0]), (BUG_REASON, [2]), (INFRA_REASON, [1])],
+        "baseline_plans": 3,
+        "baseline_barriers": 2,
+        "pulse": ("Red", "Support / TAC", "Sev 1 routing outage open six days; engineering fix pending and daily bridge in place."),
+    },
+    "initech": {
+        "sector": "Technology SaaS",
+        "initiative": "tenant onboarding pilot",
+        "account": "BU - INITECH FINANCIAL LLC",
+        "customer": "Initech Financial",
+        "contact": "Sam Patel",
+        "products": ["Webex Calling"],
+        "touches": 1,
+        "cases": [],
+        "candidates": [],
+        "baseline_plans": 0,
+        "baseline_barriers": 0,
+        "pulse": ("Green", "Relationship", "New customer; kickoff held and onboarding plan drafted."),
+    },
+    "metropolis": {
+        "sector": "Public Sector / Healthcare",
+        "initiative": "clinic scheduling rollout",
+        "account": "BU - METROPOLIS HEALTH ALLIANCE",
+        "customer": "Metropolis Health",
+        "contact": "Jordan Lee",
+        "products": ["Webex Contact Center", "Webex Calling", "Video Devices", "Duo"],
+        "touches": 10,
+        "cases": [("Severity 2", 40, ""), ("Severity 3", 25, ""), ("Severity 2", 9, "CSCwz20001")],
+        "candidates": [(TAC_REASON, [0]), (TAC_REASON, [2])],
+        "covered": [0],
+        "baseline_plans": 60,
+        "baseline_barriers": 12,
+        "pulse": ("Yellow", "Adoption", "Backlog of open plans under review; two Sev 2 cases tracked with TAC."),
+    },
+    "globex": {
+        "sector": "High-Growth Mid-Market",
+        "initiative": "new site expansion",
+        "account": "BU - GLOBEX INDUSTRIAL SOLUTIONS",
+        "customer": "Globex Industrial",
+        "contact": "Jos\u00e9 M\u00fcller-\u00d8ster",
+        "products": ["Cloud Contact Center", "Webex Calling"],
+        "touches": 5,
+        "cases": [("Severity 2", 18, "CSCwz30001")],
+        "candidates": [(TAC_REASON, [0])],
+        "baseline_plans": 2,
+        "baseline_barriers": 0,
+        "pulse": ("Yellow", "Product / Quality", ""),
+        "adversarial": True,
+    },
+}
+
+
+def load_kit() -> Any:
+    if "real_run_kit" in sys.modules:
+        return sys.modules["real_run_kit"]
+    spec = importlib.util.spec_from_file_location("real_run_kit", ROOT / "scripts" / "real_run_kit.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    sys.modules["real_run_kit"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _fixture_id(rng: random.Random, prefix: str) -> str:
+    return prefix + "FIC" + "".join(rng.choice(string.ascii_letters + string.digits) for _ in range(11))
+
+
+def _fit(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "."
+
+
+def build_account(key: str, n: int, per: int, seed: int, ws: date, we: date) -> dict[str, Any]:
+    spec = ARCHETYPES[key]
+    kit = load_kit()
+    rng = random.Random(f"{seed}:{key}:{n}")
+    account = spec["account"] if per == 1 else f"{spec['account']} {n:03d}"
+    adversarial = bool(spec.get("adversarial"))
+    contact = spec["contact"]
+    days = (we - ws).days
+    owned = list(spec["products"])
+    target = (we + timedelta(days=21)).isoformat()
+
+    interactions = []
+    for i in range(spec["touches"]):
+        d = ws + timedelta(days=(i * days) // max(1, spec["touches"]))
+        title = f"{spec['customer']} sync {i + 1}"
+        summary = f"Reviewed {spec['initiative']} with {contact} and agreed the next step."
+        if adversarial:
+            title = f"\u201c{spec['customer']}\u201d review {i + 1} - Ph\u00e1se {i + 1}"
+            summary = f"Reviewed {spec['initiative']}. Na\u00efve routing caf\u00e9 test with {contact}; \u2018quoted\u2019 notes and \u00fcmlauts kept. \U0001f680"
+        interactions.append(
+            {
+                "interaction_type": "meeting" if i % 2 == 0 else "email",
+                "date": d.isoformat(),
+                "time": f"{9 + i % 8:02d}:{(i * 7) % 60:02d}",
+                "title": title,
+                "summary": summary,
+                "participants": [f"{CSM} (Cisco)", f"{contact} ({spec['customer']})"],
+                "next_step": f"Confirm step {i + 1}",
+                "next_step_owner": CSM if i % 2 == 0 else contact,
+                "next_step_due": min(we, d + timedelta(days=2)).isoformat(),
+            }
+        )
+
+    used_srs: set[str] = set()
+
+    def new_sr() -> str:
+        while True:
+            sr = "70" + "".join(rng.choice(string.digits) for _ in range(7))
+            if sr not in used_srs:
+                used_srs.add(sr)
+                return sr
+
+    cases = []
+    for sev, open_days, defect in spec["cases"]:
+        sr = new_sr()
+        issue = f"{spec['customer']} agents report a {sev.lower()} issue on {owned[0]}."
+        if defect:
+            issue += f" Linked to defect {defect}."
+        cases.append(
+            {
+                "sr_number": sr,
+                "severity": sev,
+                "case_subject": f"{owned[0]} issue for {spec['customer']} ({sev})",
+                "issue_description": issue,
+                "current_engineering_status": "Under review",
+                "operational_impact": spec["initiative"] if any(len(cases) in idx for _, idx in spec["candidates"]) else "",
+                "bems_id": "", "tce_owner": "", "vendor_partner": "", "vendor_case_id": "",
+                "committed_cadence": "", "feature_category": "",
+                "opened_date": (we - timedelta(days=open_days)).isoformat(),
+            }
+        )
+
+    baseline_barriers = []
+    for b in range(spec["baseline_barriers"]):
+        baseline_barriers.append(
+            {
+                "record_id": _fixture_id(rng, "aGte"),
+                "title": f"Existing barrier {b + 1} for {spec['customer']}",
+                "status": "Open",
+                "reason": TAC_REASON,
+                "product": owned[b % len(owned)],
+                "sr_numbers": [new_sr()],
+            }
+        )
+
+    covered = set(spec.get("covered", []))
+    candidates, approved_barriers = [], []
+    for c, (reason, case_idx) in enumerate(spec["candidates"]):
+        cid = f"C{c + 1}"
+        srs = [cases[i]["sr_number"] for i in case_idx]
+        existing = ""
+        if c in covered:
+            existing = baseline_barriers[0]["record_id"]
+            baseline_barriers[0]["sr_numbers"] = list(srs)
+        title = _fit(f"{owned[c % len(owned)]} blocked for {spec['customer']} ({reason.split()[0]})", 80)
+        candidates.append(
+            {
+                "id": cid,
+                "title": title,
+                "product": owned[c % len(owned)],
+                "affected_scope": spec["initiative"],
+                "waiting_on": "TAC" if reason == TAC_REASON else "Cisco BU",
+                "severity": "High" if c == 0 else "Medium",
+                "quote_source": interactions[0]["title"],
+                "blocked_capability": f"{owned[c % len(owned)]} rollout",
+                "operational_evidence": f"{len(srs)} linked case(s); customer reported impact in the weekly sync.",
+                "verbatim_quote": "We cannot roll this out to the next site until it is fixed.",
+                "suggested_reason": reason,
+                "linked_sr_numbers": srs,
+                "already_covered_in_csconsole": bool(existing),
+                "existing_barrier_id": existing,
+            }
+        )
+        bid = f"B{c + 1}"
+        if existing:
+            approved_barriers.append(
+                {"id": bid, "candidate_id": cid, "decision": "exclude", "basis": f"Already open in CSConsole as {existing}."}
+            )
+            continue
+        description = f"{title}. Customer impact confirmed in the weekly sync."
+        if srs:
+            description += f" TAC SRs: {', '.join(srs)}."
+        barrier = {
+            "id": bid,
+            "candidate_id": cid,
+            "decision": "approve",
+            "basis": "Customer confirmed the blocker in the weekly sync.",
+            "title": title,
+            "product": owned[c % len(owned)],
+            "root_cause": reason,
+            "description": _fit(description, 1500),
+            "sr_numbers": srs,
+            "severity": "High" if c == 0 else "Medium",
+            "status": "Open",
+            "next_step": kit.BARRIER_NEXT_STEP_BY_REASON[reason],
+            "notes": "Track weekly until resolved.",
+        }
+        if reason in kit.AHA_JIRA_REQUIRED_REASONS:
+            barrier["aha_jira_link"] = f"https://csconsole.example.com/browse/FIC-{100 + c}"
+        approved_barriers.append(barrier)
+
+    excluded_issues = [
+        {"sr_number": case["sr_number"], "reason_excluded": "Configuration question; no adoption impact."}
+        for i, case in enumerate(cases)
+        if not any(i in idx for _, idx in spec["candidates"])
+    ]
+    packet = {
+        "export_scope": ["action_plans", "adoption_barriers", "customer_pulse"],
+        "reporting_period": {"start": ws.isoformat(), "end": we.isoformat(), "label": f"{ws} to {we}"},
+        "account_context": {
+            "customer_name": spec["customer"], "account_name": account, "savm_id": "", "prepared_by": CSM,
+            "theater_region": "", "technology_domain": owned[0], "feature_category": "",
+            "customer_pulse_rating": "", "impacted_organization": "", "impacted_user_count": "",
+        },
+        "active_cases": cases,
+        "interactions": interactions,
+        "barrier_candidates": candidates,
+        "excluded_technical_issues": excluded_issues,
+        "coverage": {
+            "interactions_read": len(interactions),
+            "cases_read": len(cases),
+            "issues_evaluated": len(candidates) + len(excluded_issues),
+            "barriers_identified": len(candidates),
+            "truncated": False,
+        },
+        "verbatim_evidence_quotes": ["We cannot roll this out to the next site until it is fixed."] if candidates else [interactions[0]["summary"]],
+    }
+
+    touch_ids = [kit.touch_id(i, t) for i, t in enumerate(interactions)]
+    plans = []
+    groups = [touch_ids[i : i + 3] for i in range(0, len(touch_ids), 3)] or []
+    for g, group in enumerate(groups):
+        name = f"{spec['customer']} rollout step {g + 1}"
+        items = [
+            {
+                "action": f"Confirm step {g * 3 + k + 1} with the customer team",
+                "due_date": (we + timedelta(days=7 + k)).isoformat(),
+                "owner": CSM if k % 2 == 0 else contact,
+                "notes": "",
+            }
+            for k in range(len(group))
+        ]
+        description = f"Plan for {spec['customer']} built from {len(group)} dated touch(es) in this window."
+        if adversarial:
+            name = _fit(f"\u201c{spec['customer']}\u201d caf\u00e9 rollout - Ph\u00e1se {g + 1} " + "x" * 80, 80)
+            items = [
+                {
+                    "action": _fit(f"Na\u00efve \u2018step\u2019 {k + 1} - confirm with {contact} " + "y" * 80, 80),
+                    "due_date": (we + timedelta(days=7 + k)).isoformat(),
+                    "owner": CSM,
+                    "notes": "",
+                }
+                for k in range(5)
+            ]
+            description = _fit(f"{spec['customer']} - caf\u00e9 rollout with \u201cquoted\u201d scope. " + "z" * 300, 255)
+        plans.append(
+            {
+                "id": f"M{g + 1}",
+                "plan_name": name,
+                "description": description,
+                "status": "In Progress",
+                "priority": "High" if g == 0 else "Medium",
+                "reason": "Customer deployment milestone",
+                "template": TEMPLATES[g % len(TEMPLATES)],
+                "product": owned[g % len(owned)],
+                "action_type": "Adoption",
+                "action_sub_type": ["Software"],
+                "target_date": target,
+                "touch_ids": group,
+                "items": items,
+            }
+        )
+
+    baseline_plans = [
+        {
+            "record_id": _fixture_id(rng, "aGte"),
+            "title": f"Existing plan {p + 1:02d} for {spec['customer']}",
+            "status": "On Track",
+            "product": owned[p % len(owned)],
+            "target_date": (ws - timedelta(days=30 - p % 30)).isoformat(),
+        }
+        for p in range(spec["baseline_plans"])
+    ]
+    color, category, comment = spec["pulse"]
+    if adversarial:
+        comment = _fit(f"\u201c{spec['customer']}\u201d caf\u00e9 rollout steady - na\u00efve routing fixed. " + "w" * 300, 255)
+    pulse_product = owned[0]
+    baseline_pulses = [
+        {"record_id": _fixture_id(rng, "aHle"), "color": "Gray", "product": pulse_product, "comment": "Earlier pulse."}
+    ]
+    root_causes = sorted({b["root_cause"] for b in approved_barriers if b.get("decision") == "approve"} | {TAC_REASON})
+    baseline = {
+        "account": account,
+        "plans": baseline_plans,
+        "barriers": baseline_barriers,
+        "pulses": baseline_pulses,
+        "templates": TEMPLATES,
+        "root_causes": root_causes,
+        "products": owned,
+        "owned_products": owned,
+    }
+    approved = {
+        "account": account,
+        "csm": CSM,
+        "cisco_owners": [CSM],
+        "plans": plans,
+        "barriers": approved_barriers,
+        "excluded_touch_ids": {},
+    }
+    governed = (
+        f"Please create/update Customer Pulse for Account {account}: Color: {color}, Category: {category}, "
+        f"Product: {pulse_product}, Comment: {comment}"
+    )
+    gated_barriers = sum(1 for b in approved_barriers if b.get("decision") == "approve")
+    return {
+        "slug": kit.slug(account),
+        "archetype": key,
+        "account": account,
+        "window": {"start": ws.isoformat(), "end": we.isoformat()},
+        "packet": {"customer_evidence_packet": packet},
+        "baseline": baseline,
+        "approved": approved,
+        "pulse": {"rating": color, "category": category, "product": pulse_product, "comment": comment, "governed": governed},
+        "expected": {
+            "plans": len(plans),
+            "barriers": gated_barriers,
+            "messages": len(plans) + gated_barriers,
+            "no_barriers": gated_barriers == 0,
+            "excluded_candidates": len(approved_barriers) - gated_barriers,
+            "baseline_plans": len(baseline_plans),
+        },
+    }
+
+
+def generate(out: Path, *, seed: int = 1226, per_archetype: int = 1, window_start: str = "2026-11-30", window_end: str = "2026-12-13") -> list[dict[str, Any]]:
+    ws, we = date.fromisoformat(window_start), date.fromisoformat(window_end)
+    if we < ws:
+        raise ValueError("window end is before window start")
+    if per_archetype < 1:
+        raise ValueError("per-archetype must be at least 1")
+    out.mkdir(parents=True, exist_ok=True)
+    manifest = []
+    for key in ARCHETYPES:
+        for n in range(1, per_archetype + 1):
+            acct = build_account(key, n, per_archetype, seed, ws, we)
+            folder = out / acct["slug"]
+            folder.mkdir(parents=True, exist_ok=True)
+            files = {
+                "packet.json": acct["packet"],
+                "baseline.json": acct["baseline"],
+                "approved.json": acct["approved"],
+                "pulse.json": acct["pulse"],
+                "expected.json": acct["expected"],
+                "plans.json": acct["baseline"]["plans"],
+                "barriers.json": acct["baseline"]["barriers"],
+                "pulses.json": acct["baseline"]["pulses"],
+                "owned_products.json": acct["baseline"]["owned_products"],
+                "templates.json": acct["baseline"]["templates"],
+            }
+            for name, obj in files.items():
+                (folder / name).write_text(json.dumps(obj, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+            manifest.append(
+                {
+                    "slug": acct["slug"],
+                    "archetype": key,
+                    "sector": ARCHETYPES[key]["sector"],
+                    "account": acct["account"],
+                    "window": acct["window"],
+                    "folder": acct["slug"],
+                    "expected": acct["expected"],
+                }
+            )
+    (out / "manifest.json").write_text(
+        json.dumps({"seed": seed, "per_archetype": per_archetype, "accounts": manifest}, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return manifest
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--seed", type=int, default=1226)
+    ap.add_argument("--per-archetype", type=int, default=1)
+    ap.add_argument("--window-start", default="2026-11-30")
+    ap.add_argument("--window-end", default="2026-12-13")
+    args = ap.parse_args(argv)
+    try:
+        manifest = generate(
+            Path(args.out),
+            seed=args.seed,
+            per_archetype=args.per_archetype,
+            window_start=args.window_start,
+            window_end=args.window_end,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"accounts": len(manifest), "out": str(Path(args.out))}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

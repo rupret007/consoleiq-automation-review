@@ -1,0 +1,75 @@
+# ConsoleIQ (csconsole-myagent) agent rules
+
+Read TEAM_PLAYBOOK.md first. Durable lessons live in .cursor/rules/improvement-lessons.mdc.
+
+## Writes
+- ConsoleIQ never writes to CSConsole or Salesforce on its own. Never commit or save in CSConsole
+  or Salesforce on a CSM's behalf.
+- Circuit Web defaults to paste and stop (/consoleiq-sync): show the governed diff and any
+  held-back records, open Circuit Web in playwright-browser, confirm the active chat is
+  Customer Success Assistant at
+  https://circuit.example.invalid/app/home?agent=00000000-0000-4000-8000-000000000000
+  (the Circuit display name for customer_success_ai_assistant; not a team space or direct
+  message), paste the prompt from
+  `circuit_prompt` (consoleiq-cli MCP) or `consoleiq circuit-prompt`, read it back, then stop.
+- Pressing Send is opt-in and experimental (/consoleiq-send <ACCOUNT>). Press Send only when all
+  of these hold:
+  - the CSM typed /consoleiq-send or /consoleiq-review naming the account, and that account matches the pasted prompt;
+  - the CSM gave an explicit per-submission confirmation naming the account in this turn. No
+    blanket or advance approval, and never in unattended, scheduled, or background runs;
+  - the pasted input was read back and matches the prompt exactly.
+- Operator auto-send (/consoleiq-autosend on|off) enables guided navigation only.
+  It is off by default. Require separate named-account approval for every Send, including
+  reads, the initial request, the preview response, each child action and fresh lookup.
+  Never in scheduled or background runs. Reconfirm destination and text after each approval.
+  Use /consoleiq-review for the dedicated persistent browser. Never use a personal profile.
+  Names and child actions are limited to 80 characters, descriptions and pulse comments to 255.
+- Real-account writes are the intended outcome: the goal is real CSConsole records on real customer
+  accounts, written through the governed path and as automated as the rules allow. "Never writes on
+  its own" means never without the operator's command; it does not mean never write a real record.
+  Live tests, probes, and failure drills stay on BU - EXAMPLE SANDBOX.
+- While operator auto-send is on, the agent may also press Send on one read-only MyAgent evidence
+  request, after an exact SHA-256 read-back on the MyAgent tab only. The request must start with
+  "Read-only" and contain no create, update, close, or send instruction. Record each one with
+  `scripts/real_run_kit.py myagent-log`. One Send, at most one follow-up for a blank reply, never in
+  scheduled or background runs (see /consoleiq-autosend).
+- Press Send once. Never retry; if the outcome is unclear, stop and ask (a retry risks duplicates).
+- After Send, report Circuit's reply and record links, then log it locally with
+  `consoleiq circuit-log --account "<ACCOUNT>"` (JSON on stdin; local SQLite only). Undo is
+  `consoleiq circuit-reversal <TX_ID>`, pasted into Circuit by the same rules.
+- The CSM signs in to Circuit in the isolated browser; never handle passwords, SSO, or tokens.
+- Live write tests run only against the sandbox account BU - EXAMPLE SANDBOX
+  (001FICT00000000001). Restore the write mode to read_only afterwards.
+- The consoleiq-cli MCP tools (brief, circuit_prompt, simulate, doctor) are read-only. Do not add
+  write tools to csconsole_myagent/mcp_server.py.
+
+## Data
+- No customer names, IDs, contacts, or customer-specific branches in production code, seeds, or
+  docs. Use fictional sample accounts (BU - NORTHWIND FINANCIAL US, BU - FABRIKAM INSURANCE US) or
+  the sandbox. Customer aliases come only from the user's local customer_aliases.json.
+- Customer-facing output (customer_meeting / customer_safe) must not include ARR, renewal dates,
+  health grades, internal adoption barriers, BEMS IDs, PUB* Technical Alert IDs, or PII.
+- MCP tool results go to the model provider like chat text. Run circuit_prompt, simulate, and brief
+  only on the sandbox or fictional demo accounts unless the workspace is approved for customer data.
+- Never print tokens, keychain passwords, or the embedded read-only Keeper login.
+- Tests set CS_CONSOLE_MCP_HOME to a temp directory; never touch ~/.csconsole-myagent/prefs.json.
+
+## Code
+- Runtime is Python 3.11+ standard library. Optional extras stay optional.
+- local_app.render_app_html() is an f-string (double CSS braces); local_app.SCRIPT is a raw string.
+- Prompt constants in prompts.py must match USER_GUIDE.md fenced text blocks character for character.
+- Browser automation uses a dedicated isolated ConsoleIQ Chrome profile; never attach to the user's running Chrome.
+
+## Quality gate (all must pass before claiming done)
+- uv run --with ruff ruff check .
+- node --check on local_app.SCRIPT written to a temp .js file
+- uv run python scripts/smoke_test.py
+- uv run --with pytest --with playwright --with pillow pytest -q
+- Never skip, weaken, or delete tests; add a regression test for every bug fixed.
+
+Offline rehearsal: use consoleiq-doctor, consoleiq-simulate and consoleiq-brief
+with fictional archetypes only. Enforce zero customer PII. Ingest a single
+Contract v4.2 evidence JSON packet via check, matching account and window.
+For a saved simulation use python3 scripts/real_run_kit.py --simulate --run-dir
+"$RUN" ledger verify --json to verify the hash chain. Stop on damage or any
+unresolved send. Never use rehearsal results to authorize live actions.

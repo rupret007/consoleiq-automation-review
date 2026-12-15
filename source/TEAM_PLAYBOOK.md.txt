@@ -1,0 +1,300 @@
+# ConsoleIQ Team Playbook
+
+How a Customer Success team uses ConsoleIQ day to day. Tier 1 is for every CSM and needs no code.
+Tier 2 is for teammates who use Cursor and want an agent to drive ConsoleIQ for them.
+
+ConsoleIQ never writes to CSConsole or Salesforce on its own. In Tier 1, every write ends with a
+person pressing Send in Circuit Web or Save in CSConsole. Tier 2 adds an opt-in, experimental
+`/consoleiq-send` command that lets the Cursor agent press Send after you confirm each submission.
+
+The goal is real CSConsole records on real customer accounts, written through the governed path and
+as automated as the rules allow. "Never on its own" means never without the operator's command, not
+never a real record. The guided switch `/consoleiq-autosend on` enables navigation only.
+Require the exact account name anew for every submission, preview confirmation, child action,
+read or lookup. Use `/consoleiq-autosend off` to end guided mode. Live drills remain sandbox-only.
+
+## Tier 1: Everyday CSM (no code)
+
+On a configured Mac or Linux checkout run `./launch.sh` to open http://127.0.0.1:8765/.
+Load the reply, check the account and period, and use **Copy Circuit Write Prompt**.
+Select Customer Success Assistant in Circuit, paste manually and review each confirmation.
+A local save or copy never means the CRM was updated.
+
+### Standalone Web Cockpit
+
+Use the Mac or Windows ZIP below. Open the Desktop shortcut and keep the local
+app running on port 8765. In **Paste Evidence Packet**, review one Contract v4.2
+JSON packet for the selected account and reporting window before staging.
+Check **Run Cockpit** for outstanding records. Stop on an unconfirmed send or
+missing record link and reconcile with the operator before proceeding.
+
+
+
+
+
+
+
+
+### Morning routine (5 minutes)
+
+| Step | Where | What you do |
+| --- | --- | --- |
+| Standup rollup | **All Accounts** in the account switcher, or `consoleiq morning` | Review portfolio risk, overnight deltas, and hygiene alerts. Click a row to open that account. |
+| Fast-Paste | **Paste Text** (`Cmd+V` / `Ctrl+V`) | Paste a Webex thread, TAC email, or notes. Check the preview, then **Confirm & Stage**. |
+| Audience prompt | Executive Brief, Reports & Presentations | Pick **Customer Meeting**, **Leadership Brief**, or **TAC Sync**, then copy the prompt. Customer views strip ARR, renewals, health grades, BEMS IDs, and `PUB*` alert IDs. |
+| Run Doctor | **Run Doctor** in the top bar, or `consoleiq doctor` | Confirm SQLite, ports, and the MCP proxy are healthy before a recorded session. |
+
+### Updating CSConsole through Circuit (governed write)
+
+1. Stage your updates (Fast-Paste, **Paste Evidence Packet**, or MyAgent reply).
+2. Click **Commit to CSConsole** to open the pre-commit diff and review every field change.
+3. Click **Copy Circuit Write Prompt**, then **Launch Circuit Web**.
+4. In Circuit, open **Customer Success Assistant**
+   (`https://circuit.example.invalid/app/home?agent=00000000-0000-4000-8000-000000000000`, the room for
+   `customer_success_ai_assistant`). Paste, read it once more, and press **Send** yourself.
+5. Check **Forensic Write Transactions & 1-Click Rollback**. Only **Undo simulation**
+   changes a preview here. If the outcome is uncertain, check the original account and record
+   before any retry. Use **How to verify** on pending rows.
+
+Records that fail pre-flight checks (wrong status vocabulary, missing fields) are listed as held
+back and are never placed in the prompt.
+
+### When something looks off
+
+- Run **Run Doctor** and send the result to the team channel.
+- See [USER_GUIDE Troubleshooting](USER_GUIDE.md#troubleshooting) and the
+  [UAT Runbook recovery table](UAT_RUNBOOK.md#gate-4-recovery--edge-case-quick-reference).
+
+## Tier 2: Cursor power user
+
+### Work-machine preflight
+
+Use an approved checkout on macOS or Linux with a POSIX shell, Python 3.11+, uv, Chrome,
+Node and npm. From the project root run the following in order.
+
+```sh
+npm ci --ignore-scripts
+python3 scripts/real_run_kit.py doctor
+python3 scripts/check_browser_mcp.py
+python3 scripts/browser_workflow.py --interactive
+```
+
+The lockfile pins @playwright/mcp 0.0.87. The wrapper prefers that installation and
+otherwise uses npx with the same pin. Prime the Python environment with the normal
+project setup before offline tests. Both diagnostics use a temporary profile and loopback
+fixtures. The rehearsal uses pre-reviewed fictional decisions and sequential children.
+It cannot validate Cisco authentication, the live accessibility tree or actual CRM writes.
+
+Open the folder in Cursor and enable the configured servers. Start
+`/consoleiq-review <ACCOUNT> <START> <END>` with the approved test account. Confirm that
+the agent opens a persistent terminal with `python3 scripts/run_controller.py --cursor RUN`
+before using either tab. RUN is a private directory under ~/.csconsole-myagent/runs.
+For manual work omit --cursor. Run all kit commands inside that shell. The shell holds
+.controller.lock across approvals. Standalone CLI commands obtain a short lease. An active
+owner blocks a competing kit invocation. For handoff close the browser context and exit
+the shell. If a crash leaves a dead owner, inspect the run and add --claim-stale to the
+controller command. This archives the old lock and appends CONTROLLER_TAKEOVER. Verify
+the ledger before resuming. Never remove a lock by hand. This is local coordination,
+not an access control system. Do not share the folder across hosts.
+
+For the first work-side pass sign in personally, verify MyAgent and Customer Success
+Assistant, check readback, and stop before any write. The service manager decides which
+touches belong together, which barriers to exclude and why, and the pulse rating and
+comment. For guided reads, explicitly enable `/consoleiq-autosend on` in chat. Before any authorized sandbox write review the staged fields, then approve
+the request, preview and children separately. For one combined card use the grouped
+review in [the Cursor command](.cursor/commands/consoleiq-review.md). A hidden due date
+is unverified. Confirm it with the targeted lookup before marking the plan checked.
+
+### Recovery in either interface
+
+In Runs, choose **Reconcile disconnect** on a pending plan or item. Review the scoped
+lookup and use **Copy read-only lookup**. The cockpit does not send or modify the ledger.
+Cursor uses `lookup-prompt ID` for the same text. Wait 30–45 seconds after an interruption.
+Approve each lookup in a new thread. Empty results and partial tables require manual
+CSConsole verification. Never replay a create. If only a child is missing, separately
+approve adding just that child to the verified parent ID.
+
+A pulse may have no detail URL. Require the exact staged account name with
+` (ID: ACCOUNT_ID)` immediately after it. Save the reviewed latest-pulse response locally
+as JSON with exactly account, account_id, product, period (such as Q2 FY27), color,
+comment, submitted_by and submission_date (YYYY-MM-DD). Verify the author, date and
+quarter directly against the current submission. Product and period alone may be shared
+by successive updates. Stop on ambiguity. From confirmed_unlinked use
+`ledger move ID linked --pulse-receipt FILE` in the real-run kit. It stores the account,
+product and period plus a receipt digest. Verify before moving to checked. Never substitute
+an invented ID. Never commit receipts, profiles, run data or login files.
+
+The standalone cockpit still uses manual transfer. The browser rehearsal uses direct
+stdio without Cursor. A future cockpit browser worker should own the standalone_cockpit
+lease and use the same reviewed steps. There is no shared browser WebSocket service.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+### Cursor account review
+
+Start with `/consoleiq-review <ACCOUNT> <START> <END>` in an attended Cursor session.
+Use ISO dates and follow [the guided command](.cursor/commands/consoleiq-review.md).
+The Cursor agent drives Playwright MCP and the local run kit. The app currently offers
+manual handoff. Future app automation should call the same gates and ledger.
+
+The local browser launcher uses Node and npx with Python 3.11+. It opens a dedicated
+persistent profile in `~/.csconsole-myagent/browser-profile`. You complete Duo when required.
+Keep browser-profile, browser-output and runs private. Never copy them between machines.
+One operator and one agent use the profile at a time. Reuse the existing MyAgent and
+Customer Success Assistant tabs after verifying their URLs and selected assistant.
+The launcher can also accept an optional debugging port from an already running
+dedicated profile. It refuses a port that does not match that profile's active endpoint.
+Never use ordinary Chrome or enter sign-in details into chat.
+
+### Full offline rehearsal
+
+Run `python3 scripts/browser_workflow.py` to exercise the two tabs with a temporary profile,
+fictional evidence, a reviewed fixture, separate simulated approvals, child previews, barriers,
+a pulse and fresh-thread lookup. Add `--interactive` to type the fictional account name
+at each approval. Nothing is submitted to Cisco. Neither diagnostic logs in or opens
+the persistent profile. Both need the pinned npm package in the cache.
+Prime it once with `npx -y @playwright/mcp@0.0.87 --version` on a connected workstation.
+
+### Check the browser handoff locally
+
+From a source checkout on macOS, Linux or WSL with Python 3.11+, run
+`python3 scripts/check_browser_mcp.py`. This optional diagnostic uses the two configured
+stdio servers. It needs uv, Node, npx, the Playwright MCP package already cached by npm
+and an installed Chrome browser. Set `CHROME_PATH` to an alternate Chromium executable
+if needed. Package resolution runs offline. The browser gets an isolated profile and
+the staging store lives in a temporary directory.
+
+The diagnostic drives two local pages, submits a fictional read request, checks the reply
+with the run kit, and calls both `circuit_prompt` and `simulate`. It checks wrong-room
+and changed-text stops, then verifies an exact paste without pressing Circuit Send.
+The diagnostic itself drives the test. It cannot verify the agent's interpretation of chat
+commands, work SSO, live selectors, record approvals or Salesforce results.
+For a work-side check, start with the signed-in isolated browser and an approved test account.
+Verify both tab identities after SSO and use the default paste-and-stop path. Never supply
+sign-in information to the agent.
+
+### Cursor Agent Hub
+
+Enable the servers you need under Cursor Settings, MCP. The three offline tools
+require Python 3.11+ as `python3` on macOS or Linux (use WSL on Windows for
+the kit's POSIX file locks). Ask Cursor to run doctor, simulate, then brief with
+`archetype` set to `acme`, `cyberdyne`, `initech`, `metropolis` or `globex`.
+Expect a passing packet check, a checked message count, and a Markdown list
+of milestones. Each call uses temporary fixtures and discards them on exit.
+Keep zero customer PII in tool inputs and output. For a separate saved rehearsal,
+run `python3 scripts/real_run_kit.py --simulate --run-dir "$RUN" ledger verify --json`.
+Require a valid chain and reconcile unresolved sends before another send.
+Use the isolated browser for automated navigation and read-back with
+`/consoleiq-sync`. Check the assistant header and stop before Send.
+
+[.cursorrules](.cursorrules) tells the agent the house
+rules: Circuit paste-and-stop by default, Send only on an explicit per-account command and
+confirmation, sandbox-only live writes, and no customer data in code.
+
+MCP tool results reach Cursor's model provider the same way pasted chat text does. Run
+`circuit_prompt`, `simulate`, and `brief` on the sandbox (`BU - EXAMPLE SANDBOX`) or the fictional
+demo accounts unless your Cursor workspace is approved for customer data. `doctor` returns no
+customer data and shows your home folder as `~`.
+
+### Prompts that work well
+
+- "Run doctor and tell me if anything is red."
+- "Simulate the staged updates for BU - NORTHWIND FINANCIAL US and list anything held back."
+- "Build a QBR brief for the latest staged account for internal leadership."
+- "Get the Circuit write prompt, show me the diff, open Circuit Web, and paste it. Do not send."
+- "Open ConsoleIQ at http://127.0.0.1:8765 with the Playwright browser and check the dark and
+  light themes at 1280px for horizontal overflow."
+
+### Circuit from Cursor: `/consoleiq-myagent`, `/consoleiq-sync`, and `/consoleiq-send`
+
+| Command | What the agent does | Presses Send? |
+| --- | --- | --- |
+| `/consoleiq-myagent` | Opens `https://circuit.example.invalid/myagent/chat` in the isolated browser, waits for Cisco SSO if needed, and automatically clicks the top-left **MyAgent** toggle if Circuit landed on the default **Circuit** tab | Only after a new named approval for each read-only request |
+| `/consoleiq-sync` | Builds the prompt, shows the diff and held-back records, opens Circuit in the isolated browser, re-navigates past SSO to **Customer Success Assistant** (`agent=00000000-0000-4000-8000-000000000000`, the room for `customer_success_ai_assistant`), pastes, reads it back, and stops | No. You review and press Send, or run the next command |
+| `/consoleiq-send <ACCOUNT>` | Runs the same steps, checks the account matches the pasted prompt, then asks you to confirm by naming the account | Once, only after your confirmation in that turn |
+| `/consoleiq-autosend on` / `off` | Operator opt-in, off by default. Guided navigation and exact readback | Only with separate named approvals. No unattended sends |
+
+`/consoleiq-send` is opt-in and experimental. Guardrails:
+
+- You sign in to Circuit in the isolated browser window; the agent never handles credentials.
+- No blanket approval: every send needs its own confirmation naming the account, and it never runs
+  unattended or on a schedule.
+- Send is pressed once and never retried. If Circuit's reply is unclear, the agent stops and asks.
+- After a send, the agent runs `consoleiq circuit-log` so the write appears in the transaction
+  panel as **Sent via Circuit**. Use **Copy Reversal Prompt** to prepare a separate request.
+  Review it in the original room. The command `consoleiq circuit-reversal <TX_ID>` prints it.
+- Treat a pulse as permanent. Check the active period before separately approving a new rating. Never send a pulse deletion request.
+- Try it first on `BU - EXAMPLE SANDBOX`.
+
+### Governed real runs: `scripts/real_run_kit.py`
+
+For a batch of plans, barriers, and one pulse, the real-run kit builds each Customer Success
+Assistant message from a reviewed MyAgent evidence packet and tracks it in a hash-chained ledger
+until its record is linked and checked. Paste, read back (SHA-256 must match exactly), move the
+ledger to `pasted`, then collect named approval. Save the current composer again. Run
+`ledger move ID sent_unconfirmed --readback FILE --approved-account ACCOUNT` before pressing
+Send once. A missing exact digest on an old ledger requires manual reconciliation. No retry. Check the assistant's preview with `preview-fields`
+before answering `yes` or `confirm`. If the assistant leaves an Action Item off a plan, stage it
+with `add-item`. The full command list is in
+[CSCONSOLE_WRITE_PATH.md](CSCONSOLE_WRITE_PATH.md), and every sandbox record is listed in
+[docs/SANDBOX_VERIFICATION.md](docs/SANDBOX_VERIFICATION.md).
+
+Real-run checklist (from the first multi-plan real run, 2026-12-14):
+
+1. Read the account's existing plans first. Save the assistant's plan table to a file and build the
+   baseline with `baseline FILE --account A --owned-from-lookup TABLE.txt`. The assistant links only
+   products the BU already owns, so never type a product or take it from barrier text; a refused
+   product wastes a Send.
+2. `check` each week, then `prepare`. Item names must be 80 characters or fewer. List touches an
+   existing plan already covers in `excluded_touch_ids` with the reason "already covered by
+   existing CSConsole plan: TITLE". Read the `warnings` line of the `prepare` report.
+3. Review the plan sheet with the CSM before `ledger stage`. Stage the plan you want to pilot first:
+   staged order is paste order.
+4. One plan at a time, each `checked` before the next: fresh thread, paste, SHA match, `pasted`,
+   separate approvals before Send, preview confirmation, each item and fresh-thread `lookup-prompt`. The read-only
+   CSConsole tools lag behind new records, so the assistant lookup is the verification.
+5. Save a `close-prompt` (cancel by ID) for every plan when the run ends, and leave `write_mode`
+   `read_only`.
+6. Know the limits: the assistant's preview does not show Template or Target Date, and its plan
+   table shows Due Date as `-`, so those two fields cannot be checked through the assistant.
+7. Barriers are not one per open SR. Send the read-only adoption barriers request (it returns judged
+   `barrier_candidates`, logged with `myagent-log`), run `check`, and give every candidate a `decision`
+   and a `basis` in the approved file. Write only the ones the CSM approves as actual adoption barriers;
+   zero barriers is a valid result and `prepare` records `no_barriers`. A reason the account has not
+   used needs `--allow-new-reason`. To close a barrier that is already open, use
+   `resolve-barrier --status-only` so its Additional Details stay.
+
+### Read the run audit
+
+Run `consoleiq audit RUN_DIR` for a read-only report. Add `--json` to inspect
+`review_status` and `reconciliation`. The exit code and `ok` describe the integrity
+checks. A valid chain can still have work that blocks the next paste.
+
+- **BLOCKED** means stop and check each listed message. Never resend. For a pasted message,
+  compare the readback to the original thread. For an unconfirmed send, verify what happened
+  before recording an outcome. Use `lookup-prompt` only for eligible plans and items.
+- **FAIL** means an integrity check failed. Inspect the reported problems first. A damaged
+  chain cannot supply trusted recovery steps or reversal prompts.
+- **PASS** means the audit found no failed checks or blocking states. Check for skipped
+  checks and any staged or unfinished work. This result does not authorize a send.
