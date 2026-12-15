@@ -1,0 +1,374 @@
+"""One attended plan built from a new evidence run. No browser or network access."""
+
+import hashlib
+import json
+from pathlib import Path
+
+from scripts import real_run_kit as kit
+from scripts.browser_workflow import Stop, require
+from scripts.plan_review import expected_plan, unique_keys
+
+
+class ReviewError(ValueError):
+    """Correctable operator input. Only fixed messages go back to the form."""
+
+
+def baseline_request(account, aid):
+    return (
+        f'Read-only account baseline for BU "{account}" (ID: {aid}). '
+        "Never create, update, confirm, close or send anything. Read all pages. "
+        "Return one JSON object with account, account_id, complete, truncated, "
+        "plans (each with product, title, status, target_date, record_id, description, sr_numbers, defect_ids), "
+        "barriers (record_id, title, status, product, description, reason, sr_numbers, defect_ids), pulses (product, color, period, category, comment), "
+        "templates, root_causes, products and owned_products as lists of names. "
+        "Use exact stored values. Use empty lists only for verified empty results. "
+        "If any list is unavailable, ambiguous or partial, set complete=false and truncated=true."
+    )
+
+
+def read_baseline(reply, account, aid):
+    text = reply.strip()
+    if text.startswith("\x60\x60\x60json\n") and text.endswith("\n\x60\x60\x60"):
+        text = text[8:-4]
+    message = "Incomplete account lookup. Check all pages, identity, products and templates. Nothing staged."
+    try:
+        data = json.loads(text, object_pairs_hook=unique_keys)
+        require(
+            isinstance(data, dict)
+            and data.get("account_id") == aid
+            and data.get("complete") is True
+            and data.get("truncated") is False,
+            message,
+        )
+        base = kit.validate_baseline(data, account)
+        for key in ("owned_products", "templates"):
+            require(
+                base.get(key)
+                and all(
+                    isinstance(s, str) and s.strip() and kit.clean_ok(s)
+                    for s in base[key]
+                ),
+                message,
+            )
+        for row in base["plans"]:
+            require(
+                isinstance(row.get("status"), str)
+                and row["status"].strip()
+                and isinstance(row.get("description"), str)
+                and all(
+                    isinstance(row.get(k), list) for k in ("sr_numbers", "defect_ids")
+                ),
+                message,
+            )
+        require(all(isinstance(row, dict) for row in base["pulses"]), message)
+        return base
+    except (ValueError, TypeError, kit.KitError, KeyError) as exc:
+        raise Stop(message) from exc
+
+
+def digest(value):
+    return kit.sha256_text(
+        json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
+    )
+
+
+def source_digest(paths):
+    result = {}
+    for path in paths:
+        require(
+            path.is_file() and not path.is_symlink(),
+            "Run inputs changed. Stop and review the run.",
+        )
+        result[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return digest(result)
+
+
+def verify_review(run, msg, account, aid):
+    """Recheck the reviewed command even after restarting from a read-only session."""
+    if not msg["id"].startswith("CockpitPlan@"):
+        return
+    path = run / "reviewed-plan.json"
+    reason = "Saved decision or source changed. Inspect the staged run before sending."
+    require(path.is_file() and not path.is_symlink(), reason)
+    saved = kit.load_json(path)
+    ws, we = saved["window"]
+    require(msg["id"] == f"CockpitPlan@{kit.acct_key(account)}@{ws}@{we}", reason)
+    current = PlanReview(run, account, aid, ws, we)
+    current.approved = saved["approved"]
+    current.text = msg["text"]
+    require(
+        saved["source"] == current.source and saved["digest"] == current.fingerprint(),
+        reason,
+    )
+
+
+def field(value):
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or not kit.clean_ok(value.strip())
+    ):
+        raise ReviewError("Fill each required field with plain, single-line text.")
+    return value.strip()
+
+
+class PlanReview:
+    def __init__(self, run: Path, account, aid, ws, we):
+        self.run = run
+        self.account = account
+        self.aid = aid
+        self.ws, self.we = ws, we
+        self.paths = (
+            run / "evidence.json",
+            kit.check_path(run, account, ws, we),
+            kit.baseline_path(run, account),
+        )
+        self.source = source_digest(self.paths)
+        self.check = kit.load_json(self.paths[1])
+        self.base = kit.load_json(self.paths[2])
+        require(
+            self.check["ok"]
+            and self.check["touches"]
+            and self.check["account"] == account
+            and self.check["window"] == {"start": ws, "end": we}
+            and self.base["account"] == account
+            and self.base.get("complete") is True
+            and self.base.get("truncated") is False,
+            "No eligible interactions or incomplete baseline. Review this run manually.",
+        )
+        self.approved = None
+
+    def model(self):
+        return {
+            "window": self.check["window"],
+            "touches": self.check["touches"],
+            "cases": self.check["cases"],
+            "candidates": self.check["candidates"],
+            "warnings": self.check["warnings"],
+            "products": self.base["owned_products"],
+            "templates": self.base["templates"],
+            "types": kit.PLAN_ACTION_TYPES,
+            "subtypes": kit.PLAN_ACTION_SUB_TYPES,
+            "existing": {
+                key: [{k: row.get(k, "") for k in fields} for row in self.base[key]]
+                for key, fields in (
+                    ("plans", ("title", "status", "target_date")),
+                    ("barriers", ("title", "status", "sr_numbers")),
+                    ("pulses", ("product", "period", "color")),
+                )
+            },
+        }
+
+    def preview(self, form, guard):
+        self.assert_fresh()
+        if not isinstance(form, dict) or form.get("reviewed") is not True:
+            raise ReviewError(
+                "Review account coverage, candidate decisions and owners first."
+            )
+        owner = field(form.get("owner"))
+        cited = form.get("include")
+        touches = {t["id"] for t in self.check["touches"]}
+        if (
+            not isinstance(cited, list)
+            or not cited
+            or not all(isinstance(i, str) and i in touches for i in cited)
+            or len(set(cited)) != len(cited)
+        ):
+            raise ReviewError("Select at least one interaction from this window.")
+        omitted = touches - set(cited)
+        skipped = {k: field(form.get("exclusion")) for k in sorted(omitted)}
+        reasons = form.get("barrier_basis")
+        if not isinstance(reasons, list) or len(reasons) != len(
+            self.check["candidates"]
+        ):
+            raise ReviewError("Every barrier candidate needs an explicit decision.")
+        barriers = [
+            {
+                "id": f"B{i}",
+                "candidate_id": row["id"],
+                "decision": "exclude",
+                "basis": field(reason),
+            }
+            for i, (row, reason) in enumerate(
+                zip(self.check["candidates"], reasons, strict=True), 1
+            )
+        ]
+        rows = form.get("items")
+        if (
+            not isinstance(rows, list)
+            or not 1 <= len(rows) <= 5
+            or not all(isinstance(row, dict) for row in rows)
+        ):
+            raise ReviewError("Include one to five actions.")
+        items = [
+            {
+                "action": field(row.get("action")),
+                "owner": owner,
+                "due_date": field(row.get("due_date")),
+                "notes": field(row["notes"]) if row.get("notes") else "",
+            }
+            for row in rows
+        ]
+        plan = {
+            k: field(form.get(k))
+            for k in (
+                "plan_name",
+                "description",
+                "reason",
+                "priority",
+                "template",
+                "product",
+                "action_type",
+                "action_sub_type",
+                "target_date",
+            )
+        }
+        plan.update(
+            id="CockpitPlan", status="In Progress", touch_ids=cited, items=items
+        )
+        if plan["priority"] not in ("High", "Medium", "Low") or any(
+            i["due_date"] > plan["target_date"] for i in items
+        ):
+            raise ReviewError(
+                "Select a priority and make the target date cover all actions."
+            )
+        errors = []
+        gated = kit.gate_plan(
+            plan,
+            {
+                "csm": owner,
+                "cisco_owners": {owner},
+                "templates": set(self.base["templates"]),
+                "owned_products": set(self.base["owned_products"]),
+                "touch_ids": touches,
+                "description_limit": min(
+                    255, kit.load_limits(self.run)["description_limit"]
+                ),
+            },
+            errors,
+        )
+        if errors or not gated:
+            raise ReviewError(
+                "Check plan and action lengths, dates, ownership, product and template."
+            )
+        text, missing = kit.build_plan_message(self.account, gated)
+        if missing:
+            raise ReviewError(
+                "Some values did not fit the command. Shorten them and review again."
+            )
+        try:
+            parsed = expected_plan(
+                {"text": text, "kind": "plan", "account": self.account}
+            )
+            guard(parsed, self.base)
+        except Stop as exc:
+            raise ReviewError(str(exc)) from exc
+        if parsed["items"] != items or any(
+            p["title"].strip().casefold() == plan["plan_name"].casefold()
+            for p in self.base["plans"]
+        ):
+            raise ReviewError(
+                "Check action details or choose a milestone distinct from existing plans."
+            )
+        self.approved = {
+            "account": self.account,
+            "csm": owner,
+            "excluded_touch_ids": skipped,
+            "plans": [plan],
+            "barriers": barriers,
+        }
+        self.text = text
+        self.seal = self.fingerprint()
+        return text
+
+    def summary(self):
+        plan = self.approved["plans"][0]
+        omitted = self.approved["excluded_touch_ids"]
+        lines = [
+            f"{self.account} · {self.ws} through {self.we}",
+            f"{len(plan['touch_ids'])} selected · {len(omitted)} set aside · {len(plan['items'])} actions",
+            "Local staging only. No barrier or pulse will be submitted.",
+            "",
+        ]
+        for row in self.check["touches"]:
+            reason = omitted.get(row["id"])
+            label = "Set aside" if reason else "Included"
+            lines.append(f"{label} · {row['date']} · {row['title']}")
+        if omitted:
+            lines.append("Reason for setting aside · " + next(iter(omitted.values())))
+        for candidate, decision in zip(
+            self.check["candidates"], self.approved["barriers"], strict=True
+        ):
+            lines.append(
+                f"Excluded barrier · {candidate['title']} · {decision['basis']}"
+            )
+        lines.extend(["", "Review SHA-256 · " + self.seal])
+        return "\n".join(lines)
+
+    def fingerprint(self):
+        return digest(
+            [
+                self.run.name,
+                self.account,
+                self.aid,
+                self.ws,
+                self.we,
+                self.source,
+                self.approved,
+                self.text,
+            ]
+        )
+
+    def assert_fresh(self):
+        require(
+            self.source == source_digest(self.paths),
+            "Evidence or baseline changed. Start a fresh review.",
+        )
+        require(
+            not kit.all_messages(self.run)
+            and not (self.run / "reviewed-plan.json").exists(),
+            "This run already has a preparation. Inspect it before continuing.",
+        )
+
+    def stage(self, session):
+        self.assert_fresh()
+        require(
+            self.approved
+            and session.run == self.run
+            and session.account == self.account
+            and session.aid == self.aid
+            and session.text == self.text
+            and self.seal == self.fingerprint(),
+            "Review changed. No plan staged.",
+        )
+        review_path = self.run / "reviewed-plan.json"
+        kit.write_json_new(
+            review_path,
+            {
+                "digest": self.seal,
+                "source": self.source,
+                "approved": self.approved,
+                "window": [self.ws, self.we],
+            },
+        )
+        session.kit(
+            "prepare",
+            session.private_file(json.dumps(self.approved)),
+            "--account",
+            self.account,
+            "--window-start",
+            self.ws,
+            "--window-end",
+            self.we,
+        )
+        path = kit.messages_path(self.run, self.account, self.ws, self.we)
+        messages = kit.load_json(path)["messages"]
+        require(
+            len(messages) == 1
+            and messages[0]["kind"] == "plan"
+            and messages[0]["text"] == self.text
+            and source_digest(self.paths) == self.source,
+            "Preparation changed. Inspect local files. No browser send.",
+        )
+        session.kit("ledger", "stage", "--messages", path)
+        return messages[0]["id"]

@@ -35,6 +35,124 @@ handoff available if a workstation lacks these prerequisites.
    `CONSOLEIQ_TEST_GUIDED=1 uv run --with pytest pytest -q tests/test_guided_browser.py`.
    It drops a receipt after a partial save. Only the missing child should be proposed.
 
+### Build a plan in the app without Cursor
+
+After the one-time setup, open **Runs → Guided browser review → Build a fictional
+plan from evidence**. The shorter **Start fictional rehearsal** still uses prepared
+decisions. The interactive path takes your decisions in the cockpit and runs the
+same local preparation and ledger commands for you. It needs no Cursor window,
+copying between chats or hand-edited JSON when both read requests succeed.
+
+1. Confirm the two assistant destinations and approve the read-only MyAgent request.
+   Check the reporting dates. Review the reported counts and approve a new read-only
+   account lookup in Customer Success Assistant. This second read asks for all pages
+   and exact product ownership. It does not create an Action Plan.
+2. Expand **Review account records and cases**. Check current milestones, active
+   barriers and pulse context against the available information. A returned completeness
+   flag is an assistant claim. If you cannot establish coverage, stop.
+3. Select related interactions. State why you set the remaining ones aside. Choose
+   **Draft from selection** to use the first selected title and summary and up to five
+   distinct next steps in evidence order. Inspect every source, especially any remaining
+   steps beyond five. Change wording, add or remove actions, and verify dates.
+4. Choose the owned product, template, action type, subtype and priority. Enter a
+   business reason and one Cisco owner for all actions. This path prepares an
+   in-progress plan. For another status, multiple owners or a new adoption barrier,
+   stop and use the existing decision workflow. Never invent an exclusion to proceed.
+   Every excluded barrier candidate needs its own explanation.
+5. Confirm your review, type the account and select **Preview local command**.
+   Inspect the exact command and exclusions. To revise, type the account and select
+   **Edit plan**. Review the revised command separately. **Stage locally only**
+   saves a reviewed decision, prepared message and staged ledger entry. No create
+   command has been pasted or sent at that point.
+6. In rehearsal or an authorized sandbox drill, choose whether to paste the draft
+   without sending. Inspect it again before approving the request, grouped children,
+   lookup and final local verification. A fictional run is discarded when closed.
+
+**On the authorized workstation**, use **Collect evidence and build a plan** with
+the sandbox dates after the read preflight below. **Evidence only** preserves the
+shorter workflow. Read mode stops after local staging. To continue later in a
+separately authorized sandbox session, refresh Runs, select the saved run and open
+its staged plan. The app rechecks the decision and source files before continuing.
+The account lookup requires a complete structured reply with matching name and ID,
+earlier plan references, barrier and pulse lists, templates and owned products.
+If the service returns a partial table, prose or no accessible template list, use
+the manual baseline workflow. Never mark incomplete results as complete.
+
+**Recovery.** Each decision expires after five minutes. Close the panel to release
+the controller. Unsaved form edits are local to the open review. After interruption
+inspect the private run for reviewed-plan.json, messages and the ledger before
+starting another review. A local decision file alone does not prove staging or a
+remote save. Never delete a ledger or resend an uncertain request.
+
+For a developer check on a disposable workstation, use
+`CONSOLEIQ_TEST_GUIDED=1 uv run --with pytest --with playwright pytest -q tests/test_cockpit_plan.py`.
+This test needs Chromium for the UI and the pinned MCP browser installation.
+See [the implementation goal](docs/STANDALONE_PLAN_GOAL.md).
+
+### Record changes in the standalone cockpit
+
+Start with **Runs → Guided browser review → Record operation → Rehearse record change**. Leave Cursor closed. The app owns a temporary profile, two browser tabs and a fictional assistant. Use the exact fictional account displayed at each checkpoint. The rehearsal disappears when the session ends.
+
+For a first drill select **Update existing Action Plan**. Choose the existing plan, change its target date and describe the production check. Review the comparison and stage locally. Approve the preflight, request and confirmation separately. After the fresh lookup, select **After verification, draft a separate permanent Customer Pulse** before accepting the lookup. For rehearsal, use the prefilled fictional quarter and submitter, select Yellow and describe the remaining risk. Confirm permanence. The pulse gets a separate review and approvals.
+
+| Operation | What to check before sending | What stops the flow |
+| --- | --- | --- |
+| Update existing Action Plan | Compare the exact ID, title and product. Change the status, date or description. Open-plan status choices are On Track, On Hold and New Request. | Changed baseline, duplicate ID, unchanged draft or closed plan. No conversion to a new plan. |
+| Create adoption barrier | Select an uncovered candidate with an eligible open case. Verify a real blocked workflow and describe customer impact. The account reason determines the next step. | A matching open title, case, defect or product and reason. Reasons needing an extra change-request link require manual review. |
+| Resolve adoption barrier | Select an open barrier by ID. For a product defect, attest deployment, 48 clean hours including peak traffic and customer acceptance. Record the supporting observation. | Any missing attestation or changed record. The operator supplies the evidence. A sandbox patch alone is insufficient. |
+| Submit Customer Pulse | Start after a checked plan update or barrier creation, or choose **Draft sandbox pulse** on a checked cockpit plan in the ledger. Confirm active quarter, submitter, product, rating, category and comment. | Unchecked work, a second pulse in the same run, an identical prior pulse, missing supersession approval or stale submission date. Green requires stable production and no known open product barrier. |
+
+For an authorized workstation drill use the work modes below. Read mode can collect and stage a change locally. End the session and restart in sandbox mode to select **Review sandbox change** on a staged row. In sandbox mode you can also select **Collect sandbox evidence for selected change**. The guided Cursor command still handles plan creation. These additional decisions belong to the standalone app.
+
+**Browser checks.** The app submits a read-only request in a fresh conversation. Verify the account, ID and prior values. A changed record stops the draft. The app compares the exact composer text, records a possible send before dispatch, requires the matching preview and waits for approval before sending the confirmation. A separate fresh lookup must match the saved fields. Accept that lookup to link and check the local ledger. Pulses use account ID, product and period, with matching rating, comment, category, submission date and submitter. The ledger stores a receipt digest.
+
+**Record card review.** The cockpit prefers JSON. For these four operations it can also compare a single plain or bold labelled preview or receipt. These labels are a requested format for the pilot. They still need validation against the work service. A heading identifies the exact operation and phase. The card must include Account, Account ID, every proposed value, and each previous value labelled Current. For a new record it must explicitly show Current as None. A preview must say Confirmation Required with value Yes. Only a receipt can say Saved with value Yes. Updates and resolutions also need the exact record ID. A new barrier must receive an ID on save. A pulse must identify the fiscal period and product. Neither a preview nor a receipt proves persistence.
+
+An incomplete preview, duplicate label, mismatched ID, unexpected link, altered comment or extra instruction stops the session. Inspect any possible submission and use a fresh lookup. Never add missing labels on the assistant's behalf. If the service does not provide these details, retain manual review and capture only an authorized fictional example for compatibility work.
+
+**Service assumptions.** Account baseline collection still requires structured JSON. Single-record reads also accept complete, labelled text cards with exact identity and all requested values. The assistant must explicitly report a complete lookup with a null record to establish absence. Unexpected links, missing fields, conversational replies and partial results can stop the pilot. The fictional service tests the requested format. Actual assistant support, timing, authorization, underlying persistence and identity session lifetime require a work-machine check. No direct CRM calls, production mode, automatic retry, deletion or pulse reversal are added.
+
+**Recovery.** If a request might have been submitted, wait at least 45 seconds after the last ledger change. Choose **Review sandbox lookup** for that record. Approve only a fresh read and compare results before accepting. Missing, ambiguous or mismatched results stay unresolved. Inspect the actual record manually. Never resend to discover whether a request succeeded. A pasted but unsent draft requires manual inspection and clearing. Stopping a session or reverting code cannot undo a remote change.
+
+**Import and rollback.** Use the reviewed private main revision, including the cockpit, session engine, record module, card comparison, simulator, kit and bundle list. The older transfer guide alone omits this work. Run `CONSOLEIQ_TEST_GUIDED=1 uv run --with pytest --with playwright pytest -q tests/test_cockpit_records.py` with the installed browser kit. For rollback, stop both hosts, preserve private run files and reconcile possible submissions. Revert the change and restart with work modes disabled. Keep the public snapshot separate.
+
+### Prove standalone browser operation first
+
+In the trusted private checkout, install the pinned dependencies as above, close
+Cursor and run `python3 scripts/check_browser_mcp.py --mode standalone`. The diagnostic
+starts the local cockpit on a temporary loopback port and drives the same guided route
+as the Runs panel. Its built-in decisions apply only to a disposable fictional account.
+It accepts no target, transaction or work-mode arguments. Expect connect, evidence,
+request, preview, lookup, verify and complete. Missing phases mean the drill failed.
+This proves local transport and state transitions. Check the UI separately in Runs.
+In Cursor compare the phase order, account, child count and terminal state. Session
+identifiers, timestamps and ledger hashes will differ.
+
+Current scope and recovery rules follow the [reliability goal](docs/GUIDED_RELIABILITY_GOAL.md).
+A test run cannot establish workplace approval, sign-in lifetime or how the live
+assistant formats a reply. Treat Contract v4.2 as a project request format.
+
+### How to interpret a stop
+
+| Message or symptom | Safe next step |
+| --- | --- |
+| AUTHENTICATION_REQUIRED before a draft | Complete sign-in personally in the dedicated browser. Restore both assistant tabs. Type the account again to recheck. No prior approval carries over. |
+| Authentication lost later or send interrupted | The session ends. Inspect drafts and the ledger. A possible submission requires fresh reconciliation. Never paste the create again. |
+| LEGACY_SERVER_ENABLED or CONTROLLER_ACTIVE | Release the other controller, disable any separately configured general browser server and restart. Never delete a lock. |
+| PARTIAL_EVIDENCE | Check every source page, complete the account baseline and import it again. A count in a packet only verifies internal consistency. |
+| UNKNOWN_PREVIEW_SHAPE | Leave the request uncertain. Inspect the existing conversation and verify in CSConsole. Do not send a blanket confirmation. |
+| UNCERTAIN_RECEIPT or incomplete lookup | Compare the parent and children independently. Keep the ledger unresolved until verified. |
+| Parent linked only | Treat suggested child additions as drafts. Check for existing children before separately authorizing anything. |
+
+The parser accepts a single grouped table in tab-separated or bounded Markdown
+form. A plain dash may stand for an undisplayed due date only in a preview.
+Sequential prompts, unfamiliar headers and conflicting links require review.
+For lookup, JSON remains supported. A card must identify one complete record,
+the exact account and ID, the plan link and fields, and a declared total matching
+the item table. Each item needs an ID, action, owner, date and notes. A summary
+with names alone cannot establish which items are missing. The service may not
+provide this detail. Never add missing values or a completeness marker yourself.
+
 ### Work-machine validation
 
 Work modes are disabled by default. The host process reads CONSOLEIQ_BROWSER_MODE at
@@ -50,8 +168,12 @@ two owners against the same dedicated profile. Do not share the folder between h
   An exact account name and ID, complete dates and non-truncated Contract v4.2 packet
   are required. Check the resulting private run folder and stop before writing.
 - **Decisions** — The CSS checks source coverage, recent changes, deduplication, customer
-  impact, open barriers, product ownership, owner and dates. Prepare and stage reviewed
-  decisions with the existing real-run kit. Never assume the first page of a portfolio is
+  impact, open barriers, product ownership, owner and dates. Use the cockpit builder above or prepare reviewed
+  decisions with the existing real-run kit. Review all pages of the existing plans,
+  barriers, recent pulses and entitlements. Only after that review, include the explicit
+  top-level booleans `"complete": true` and `"truncated": false` in the imported baseline
+  for guided sandbox creation. These are operator assertions. Older unmarked baselines
+  remain usable for manual review. Import rejects explicit partial results. Never assume the first page of a portfolio is
   complete. The pilot checks titles and shared case or defect references available in the
   baseline. Product similarity alone is insufficient. A test pass alone does not resolve a
   barrier or justify a Green pulse.
@@ -73,9 +195,8 @@ two owners against the same dedicated profile. Do not share the folder between h
 The guided engine records approval digests locally and advances the existing hash-chained
 ledger to sent_unconfirmed before the first possible write. It accepts one complete grouped
 preview with matching account, name, product, status, action type and child rows. Unknown
-dates remain pending until an independent read. Sequential previews, alternative schemas,
-barriers, permanent pulses and updates retain their existing reviewed handoff. These operations
-are outside the new automated write pilot.
+dates remain pending until an independent read. Sequential previews and unknown schemas require manual review. For other operations see
+[record changes in the standalone cockpit](#record-changes-in-the-standalone-cockpit).
 
 After interruption inspect the current conversation before starting a fresh one. Wait at
 least 45 seconds after the last ledger change. In Runs open Guided browser review and

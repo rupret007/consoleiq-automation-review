@@ -95,6 +95,8 @@ def main():
         help="Only the port published by the dedicated profile",
     )
     args = parser.parse_args()
+    if os.environ.get("CONSOLEIQ_ENABLE_LEGACY") != "1":
+        sys.exit("Legacy browser disabled. Use consoleiq-browser for attended review.")
     if os.environ.get("CONSOLEIQ_BROWSER_MODE") in ("read", "sandbox"):
         sys.exit(
             "Dedicated browser reserved for consoleiq-browser. Disable the legacy server."

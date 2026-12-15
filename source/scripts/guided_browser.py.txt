@@ -20,16 +20,23 @@ from csconsole_myagent.prompt_examples import (
     CIRCUIT_WEB_URL,
 )
 from csconsole_myagent.simulator.csa_mock_server import CSAMockServer
-from scripts import browser_transport, generate_fictional_accounts, run_controller
+from scripts import (
+    browser_transport,
+    cockpit_plan,
+    cockpit_records,
+    generate_fictional_accounts,
+    run_controller,
+)
 from scripts import real_run_kit as kit
 from scripts.browser_profile import lock_profile, private_directory
 from scripts.browser_workflow import Stop, require
-from scripts.controlled_tab import ControlledTab
+from scripts.controlled_tab import ControlledTab, SignInRequired
 from scripts.plan_review import (
     expected_plan,
     grouped_card,
     lookup_diff,
     lookup_request,
+    receipt_id,
     unique_keys,
 )
 
@@ -66,6 +73,26 @@ def exact_packet(reply, account, account_id, ws, we):
     return wrapper
 
 
+def coverage_summary(packet):
+    counts = packet["coverage"]
+    rows = []
+    for field, group in (
+        ("interactions_read", "interactions"),
+        ("cases_read", "active_cases"),
+    ):
+        count = counts.get(field)
+        reported = str(count) if type(count) is int else "unknown"
+        rows.append(
+            f"{group}: assistant reported {reported}, packet contains {len(packet.get(group, []))}"
+        )
+    return "\n".join(
+        [
+            *rows,
+            "Source pagination has not been independently verified. Review all pages before staging.",
+        ]
+    )
+
+
 def guard_duplicates(plan, baseline):
     def refs(value):
         return set(
@@ -92,8 +119,9 @@ def guard_duplicates(plan, baseline):
 
 
 class Session:
-    def __init__(self, owner):
+    def __init__(self, owner, modes=None):
         self.owner = owner
+        self.modes = tuple(available()) if modes is None else tuple(modes)
         self.stack = ExitStack()
         self.sid = secrets.token_hex(20)
         self.known = ""
@@ -102,6 +130,8 @@ class Session:
         self.mid = ""
         self.approval_nonce = ""
         self.phase = ""
+        self.flow = None
+        self.compose = False
         self.expected = None
         self.seq = 0
 
@@ -141,9 +171,38 @@ class Session:
 
     def start(self, args):
         self.mode = args.get("mode", "rehearsal")
-        require(self.mode in available(), "Browser mode disabled on this workstation.")
+        require(self.mode in self.modes, "Browser mode disabled on this workstation.")
         self.demo = self.mode == "rehearsal"
+        self.compose = args.get("compose") is True
+        require(
+            not self.compose
+            or (
+                self.owner == "standalone_cockpit"
+                and self.mode in ("rehearsal", "evidence")
+            ),
+            "Plan builder requires a new cockpit evidence session.",
+        )
+        self.operation = args.get("operation", "")
+        require(
+            not self.operation
+            or (
+                self.owner == "standalone_cockpit"
+                and (
+                    (
+                        self.compose
+                        and self.operation in ("plan_update", "barrier", "resolve")
+                    )
+                    or (self.mode == "plan" and self.operation == "pulse")
+                )
+            ),
+            "Unsupported operation.",
+        )
         self.temp = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        if not self.demo:
+            require(
+                "playwright-browser" not in browser_transport.specs,
+                "LEGACY_SERVER_ENABLED: Remove the legacy browser registration and restart both hosts.",
+            )
         home = self.temp if self.demo else Path.home()
         if self.demo:
             self.ws, self.we = "2026-12-07", "2026-12-13"
@@ -185,6 +244,24 @@ class Session:
                 )
             )
             mock.assistant.grouped = True
+            if self.compose:
+                baseline = self.fixture["baseline"]
+                mock.assistant.account_snapshot = {
+                    **baseline,
+                    "account_id": self.aid,
+                    "complete": True,
+                    "truncated": False,
+                    "plans": [
+                        dict(row, description="", sr_numbers=[], defect_ids=[])
+                        for row in baseline["plans"]
+                    ],
+                }
+                if self.operation:
+                    from scripts.record_fixture import RecordAssistant
+
+                    mock.assistant.records = RecordAssistant(
+                        mock.assistant.account_snapshot
+                    )
             mock.assistant.seed_owned_products(
                 self.account, self.fixture["baseline"]["owned_products"]
             )
@@ -198,7 +275,12 @@ class Session:
                 validator.SANDBOX_ACCOUNT_NAME,
                 validator.SANDBOX_ACCOUNT_ID,
             )
-            self.stack.enter_context(lock_profile(home))
+            try:
+                self.stack.enter_context(lock_profile(home))
+            except RuntimeError as exc:
+                raise Stop(
+                    "CONTROLLER_ACTIVE: Release the other browser owner before continuing."
+                ) from exc
             root = private_directory(kit.REAL_HOME / "runs")
             if self.mode == "evidence":
                 ws, we = (
@@ -221,7 +303,18 @@ class Session:
             options = []
         self.key = self.stack.enter_context(run_controller.lease(self.run, self.owner))
         if self.mode in ("plan", "reconcile"):
-            self.load_plan(args["id"], args["tip"])
+            mid = args["id"]
+            if self.operation or mid.startswith(("Record-", "PULSE@")):
+                kind = self.operation or kit.state_map(self.entries())[mid]["kind"]
+                require(
+                    self.owner == "standalone_cockpit"
+                    and kind in cockpit_records.KINDS,
+                    "Use the cockpit for record operations.",
+                )
+                self.flow = cockpit_records.RecordFlow(self, kind)
+                self.flow.load(mid, args["tip"])
+            else:
+                self.load_plan(mid, args["tip"])
         call = self.stack.enter_context(
             browser_transport.server(
                 "playwright-browser", options, home, dedicated=not self.demo, quiet=True
@@ -296,11 +389,12 @@ class Session:
                 cur["state"] == "staged" and self.plan["items"],
                 "Use a staged plan with children.",
             )
+            cockpit_plan.verify_review(self.run, msg, self.account, self.aid)
             baseline = kit.load_json(kit.baseline_path(self.run, self.account))
             require(
-                baseline.get("truncated", False) is False
-                and baseline.get("complete", True) is True,
-                "Incomplete baseline. Review the existing account records first.",
+                baseline.get("truncated", False if self.demo else None) is False
+                and baseline.get("complete", True if self.demo else None) is True,
+                "PARTIAL_EVIDENCE: Review the full baseline before staging. Require complete=true and truncated=false.",
             )
             guard_duplicates(self.plan, baseline)
             self.baseline_hash = kit.sha256_text(json.dumps(baseline, sort_keys=True))
@@ -386,8 +480,11 @@ class Session:
             and self.tip() == self.bound_tip,
             "Controller or ledger changed.",
         )
-        if self.phase == "connect":
+        if self.phase in ("connect", "reauth"):
+            self.tab.check_destinations()
             self.audit()
+            if self.flow:
+                return self.flow.resume()
             if self.mode in ("rehearsal", "evidence"):
                 request = (
                     f"Read-only evidence request. Do not create, update, close, post or send anything.\n"
@@ -399,7 +496,48 @@ class Session:
             if self.mode == "reconcile":
                 return self.lookup()
             return self.plan_request()
+        if self.flow:
+            return self.flow.advance(args)
+        if self.phase == "draft":
+            try:
+                text = self.review.preview(args.get("decision"), guard_duplicates)
+            except cockpit_plan.ReviewError as exc:
+                return self.draft_offer(str(exc))
+            self.audit()
+            return self.offer("stage_plan", text, detail=self.review.summary())
+        if self.phase == "stage_plan":
+            if args.get("edit") is True:
+                return self.draft_offer()
+            self.audit()
+            mid = self.review.stage(self)
+            self.load_plan(mid, self.tip())
+            if not self.demo and "plan" not in self.modes:
+                return self.offer(
+                    "complete",
+                    "Plan staged locally. Read mode stops here. Refresh Runs to inspect the staged entry.",
+                    terminal=True,
+                )
+            return self.offer(
+                "staged",
+                "Staged locally. Continue to paste the reviewed command into a fresh assistant thread without sending.",
+                detail=self.msg["text"],
+            )
+        if self.phase == "staged":
+            self.audit()
+            self.load_plan(self.mid, self.bound_tip)
+            require(
+                self.msg["text"] == self.review.text
+                and cockpit_plan.source_digest(self.review.paths) == self.review.source,
+                "Staged content changed. Review this run manually.",
+            )
+            return self.plan_request()
         if self.phase in ("request", "preview"):
+            if self.compose:
+                require(
+                    cockpit_plan.source_digest(self.review.paths) == self.review.source,
+                    "Evidence changed. Review the run.",
+                )
+            cockpit_plan.verify_review(self.run, self.msg, self.account, self.aid)
             current = kit.load_json(kit.baseline_path(self.run, self.account))
             require(
                 kit.sha256_text(json.dumps(current, sort_keys=True))
@@ -411,7 +549,7 @@ class Session:
             self.audit()
             return self.finish()
         require(
-            self.phase in {"evidence", "request", "preview", "lookup"},
+            self.phase in {"evidence", "baseline", "request", "preview", "lookup"},
             "Session finished.",
         )
         self.tab.select(self.tab.room)
@@ -442,7 +580,31 @@ class Session:
         reply, links = result["turns"][-1]
         if self.phase == "evidence":
             return self.evidence(reply)
+        if self.phase == "baseline":
+            baseline = cockpit_plan.read_baseline(reply, self.account, self.aid)
+            self.kit(
+                "baseline",
+                self.private_file(json.dumps(baseline)),
+                "--account",
+                self.account,
+            )
+            self.review = cockpit_plan.PlanReview(
+                self.run, self.account, self.aid, self.ws, self.we
+            )
+            require(
+                cockpit_plan.source_digest(self.review.paths[:2]) == self.capture
+                and self.review.base == baseline,
+                "Source changed during account lookup. Review this run.",
+            )
+            if self.operation:
+                self.flow = cockpit_records.RecordFlow(self, self.operation)
+                return self.flow.draft()
+            return self.draft_offer()
         if self.phase == "request":
+            require(
+                not links,
+                "UNKNOWN_PREVIEW_SHAPE: Unexpected links. Check the pending request manually.",
+            )
             card = grouped_card(reply, self.plan)
             self.kit(
                 "preview-fields",
@@ -454,21 +616,7 @@ class Session:
                 "preview", "confirm", children=self.plan["items"], detail=reply
             )
         if self.phase == "preview":
-            ids = re.findall(r"\baGte[A-Za-z0-9]{14}\b", reply)
-            require(
-                reply.startswith("Action Plan created successfully!")
-                and len(set(ids)) == 1,
-                "Uncertain creation. Reconcile without replay.",
-            )
-            self.known = ids[0]
-            require(
-                self.demo
-                or (
-                    len(links) == 1
-                    and links[0] == "https://internal.example.invalid/records/" + self.known
-                ),
-                "Missing or conflicting receipt link. Reconcile.",
-            )
+            self.known = receipt_id(reply, links, self.demo)
             self.move(
                 "confirmed_unlinked",
                 "--note",
@@ -476,12 +624,7 @@ class Session:
             )
             return self.lookup()
         self.rid, self.missing = lookup_diff(
-            reply, self.plan, self.aid, self.known, self.demo
-        )
-        require(
-            not links
-            or set(links) == {"https://internal.example.invalid/records/" + self.rid},
-            "Lookup link mismatch.",
+            reply, self.plan, self.aid, self.known, self.demo, links=links
         )
         self.proof = reply
         detail = (
@@ -515,10 +658,22 @@ class Session:
         ]
         self.kit("check", self.private_file(json.dumps(packet)), *window)
         kit.write_json_new(path, packet)
+        if self.compose:
+            self.capture = cockpit_plan.source_digest(
+                [path, kit.check_path(self.run, self.account, self.ws, self.we)]
+            )
+            return self.stage(
+                "baseline",
+                "write",
+                cockpit_plan.baseline_request(self.account, self.aid),
+                fresh=True,
+                detail=coverage_summary(packet["customer_evidence_packet"]),
+            )
         if not self.demo:
             return self.offer(
                 "complete",
-                "Evidence validated. Review baseline, exclusions, milestones, barriers and pulse before preparing records.",
+                "Packet checks passed. Verify source coverage, baseline, exclusions, milestones, barriers and pulse before preparing records.",
+                detail=coverage_summary(packet["customer_evidence_packet"]),
                 terminal=True,
             )
         self.kit(
@@ -540,6 +695,12 @@ class Session:
         )
         self.load_plan(mid, self.tip())
         return self.plan_request()
+
+    def draft_offer(self, feedback=""):
+        offer = self.offer(
+            "draft", "Review one milestone. Nothing is staged or sent while you edit."
+        )
+        return {**offer, "model": self.review.model(), "feedback": feedback}
 
     def plan_request(self):
         result = self.stage("request", "write", self.msg["text"], fresh=True)
@@ -584,6 +745,7 @@ class Host:
 
     def __init__(self, owner):
         self.owner = owner
+        self.modes = tuple(available())
         self.active = None
         self.lock = threading.Lock()
         self.timer = None
@@ -615,7 +777,7 @@ class Host:
             action = args.get("action")
             if action == "queue":
                 try:
-                    require("reconcile" in available(), "Work mode is disabled.")
+                    require("reconcile" in self.modes, "Work mode is disabled.")
                     run = run_views.resolve_run(args["run"], kit.REAL_HOME / "runs")
                     rows = kit.read_ledger(run)
                     require(
@@ -634,14 +796,14 @@ class Host:
                 except (KeyError, OSError, ValueError, TypeError, kit.KitError, Stop):
                     return {"ok": False, "message": "No verified work queue available."}
             if action == "modes":
-                return {"ok": True, "modes": available()}
+                return {"ok": True, "modes": list(self.modes)}
             if action == "start":
                 if self.active:
                     return {
                         "ok": False,
                         "message": "Controller in use. Close the active session first.",
                     }
-                self.active = Session(self.owner)
+                self.active = Session(self.owner, self.modes)
             elif (
                 action not in ("approve", "cancel")
                 or not self.active
@@ -664,11 +826,21 @@ class Host:
                     "message": "Stale approval. No further action taken.",
                 }
             try:
-                response = (
-                    self.active.start(args)
-                    if action == "start"
-                    else self.active.advance(args)
-                )
+                try:
+                    response = (
+                        self.active.start(args)
+                        if action == "start"
+                        else self.active.advance(args)
+                    )
+                except SignInRequired as exc:
+                    if self.active.phase not in ("connect", "reauth"):
+                        raise Stop(
+                            "AUTHENTICATION_REQUIRED: Approval void. Reconnect personally in a new session. Inspect drafts and reconcile any possible submission first."
+                        ) from exc
+                    response = self.active.offer(
+                        "reauth",
+                        "AUTHENTICATION_REQUIRED: Complete sign-in personally in the dedicated browser. Check both assistant tabs and approve again. Do not enter credentials here.",
+                    )
                 if response["terminal"]:
                     self._release()
                 else:

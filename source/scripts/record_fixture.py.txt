@@ -1,0 +1,152 @@
+"""Disposable record store for standalone rehearsals. Parse commands independently."""
+
+import json
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from csconsole_myagent.simulator.csa_mock_server import _PULSE, _fields
+
+
+class RecordAssistant:
+    cards = False
+
+    def __init__(self, base):
+        self.rows = {}
+        self.sessions = {}
+        for key, kind in (("plans", "plan_update"), ("barriers", "resolve")):
+            for row in base[key]:
+                rid = f"aGteSIM{len(self.rows) + 1:011d}"
+                row.update(
+                    record_id=rid,
+                    description="Production rollout under review.",
+                    defect_ids=[],
+                )
+                keys = ["title", "product", "status", "description"]
+                if kind == "plan_update":
+                    keys.append("target_date")
+                self.rows[rid] = {k: row[k] for k in keys}
+        base["pulses"] = []
+        if self.cards:
+            prior = {
+                "product": base["owned_products"][0],
+                "category": "Adoption",
+                "color": "Gray",
+                "comment": "Pending assessment.",
+            }
+            target = {"product": prior["product"], "period": "Q2 FY27"}
+            base["pulses"].append({**prior, **target})
+            self.rows[json.dumps(target, sort_keys=True)] = {
+                **prior,
+                "submitted_by": "Pat Example",
+                "submission_date": "2026-12-07",
+            }
+
+    def handle(self, sid, text):
+        if text.startswith("Read-only single record lookup."):
+            query = json.loads(text.split("\nLookup: ")[1])
+            target = query["target"]
+            key = target.get("record_id") or json.dumps(target, sort_keys=True)
+            old = self.rows.get(key)
+            self.sessions[sid] = (query, key, old, None)
+            return json.dumps({**query, "complete": True, "record": old})
+        if sid not in self.sessions:
+            return None
+        q, key, old, new = self.sessions[sid]
+        kind = q["kind"]
+        if text == "confirm" and new:
+            receipt = {**q, "saved": True}
+            saved = new.copy()
+            if kind == "pulse":
+                saved.update(
+                    submitted_by="Pat Example",
+                    submission_date=datetime.now(ZoneInfo("America/Chicago"))
+                    .date()
+                    .isoformat(),
+                )
+            elif kind == "barrier":
+                saved["record_id"] = receipt["record_id"] = "aGteSIM00000009999"
+            else:
+                receipt["record_id"] = key
+            self.rows[key] = saved
+            del self.sessions[sid]
+            if self.cards:
+                return self.render(q, old, new, receipt)
+            return json.dumps(receipt)
+        fields = _fields(text.splitlines())
+        if kind == "plan_update" and text.startswith(
+            f"Please update Action Plan [ID: {key}]:"
+        ):
+            new = {
+                **old,
+                "status": fields["Status"],
+                "description": fields["Description"],
+                "target_date": fields["Target Date"],
+            }
+        elif kind == "resolve" and text.startswith(
+            f"Please update Adoption Barrier [ID: {key}]: Status: Resolved, Resolution Reason: Product Defect Resolved, Description: "
+        ):
+            new = {
+                **old,
+                "status": "Resolved",
+                "resolution_reason": "Product Defect Resolved",
+                "description": text.split("Description: ", 1)[1],
+            }
+        elif kind == "barrier" and text.startswith(
+            'Create an Adoption Barrier for BU "' + q["account"] + '"'
+        ):
+            new = {
+                "title": fields["Title"],
+                "reason": fields["Barrier Reason"],
+                "severity": fields["Severity"],
+                "product": fields["Product / Feature"],
+                "sr": fields["TAC SR"],
+                "next_step": fields["Next Step"],
+                "description": fields["Description"],
+                "status": fields["Status"],
+            }
+        elif kind == "pulse" and (match := _PULSE.fullmatch(text)):
+            _, color, category, product, comment = match.groups()
+            new = {
+                "color": color,
+                "category": category,
+                "product": product,
+                "comment": comment,
+            }
+        else:
+            return "Unknown request"
+        self.sessions[sid] = (q, key, old, new)
+        if self.cards:
+            return self.render(q, old, new, None)
+        return json.dumps({**q, "before": old, "after": new})
+
+    @staticmethod
+    def render(query, old, new, receipt):
+        kind = query["kind"]
+        heading = {
+            "pulse": "Customer Pulse Submission",
+            "plan_update": "Action Plan Update",
+            "barrier": "Adoption Barrier Creation",
+            "resolve": "Adoption Barrier Resolution",
+        }[kind]
+        rows = {"Account": query["account"], "Account ID": query["account_id"]}
+        if kind == "pulse":
+            rows["Period"] = query["target"]["period"]
+        elif kind != "barrier":
+            rows["Plan ID" if kind == "plan_update" else "Barrier ID"] = query[
+                "target"
+            ]["record_id"]
+        elif receipt:
+            rows["Barrier ID"] = receipt["record_id"]
+        if old is None:
+            rows["Current"] = "None"
+        else:
+            for key, value in old.items():
+                if key not in ("submitted_by", "submission_date"):
+                    rows["Current " + key.replace("_", " ").title()] = (
+                        value or "(blank)"
+                    )
+        for key, value in new.items():
+            rows[key.replace("_", " ").title()] = value
+        rows["Saved" if receipt else "Confirmation Required"] = "Yes"
+        heading += " Receipt" if receipt else " Preview"
+        return "\n".join([heading] + [f"{key}: {value}" for key, value in rows.items()])

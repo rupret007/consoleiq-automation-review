@@ -1,0 +1,88 @@
+"""Compare bounded, labelled record cards with a reviewed change. No browser I/O."""
+
+import re
+
+from scripts.browser_workflow import require
+
+HEADINGS = {
+    "plan_update": "Action Plan Update",
+    "barrier": "Adoption Barrier Creation",
+    "resolve": "Adoption Barrier Resolution",
+    "pulse": "Customer Pulse Submission",
+}
+ERROR = "Unrecognized or conflicting record card. Inspect the conversation and reconcile before continuing."
+
+
+def instructions(kind):
+    target = {
+        "pulse": "Period",
+        "plan_update": "Plan ID",
+        "resolve": "Barrier ID",
+        "barrier": "Barrier ID only on receipt",
+    }[kind]
+    title = HEADINGS[kind]
+    return (
+        f" If JSON is unavailable for a change, use heading {title} Preview or {title} Receipt. "
+        f"Use one line per field with label and colon. Include Account, Account ID, {target}, "
+        "and every proposed field (replace underscores with spaces). Exclude submitted_by and submission_date. "
+        "Include every previous field with Current prefix, (blank) for an empty string or Current: None for an absent record. "
+        "Use Confirmation Required: Yes for preview only, Saved: Yes for receipt only. No links or other text."
+    )
+
+
+def read_fields(lines):
+    fields = {}
+    for line in lines:
+        label, sep, value = line.removeprefix("- ").partition(":")
+        if label.startswith("**"):
+            if label.endswith("**"):
+                label = label[2:-2]
+            else:
+                require(value.startswith("**"), ERROR)
+                label, value = label[2:], value[2:]
+        require(sep and re.fullmatch(r"[A-Za-z]+(?: [A-Za-z]+)*", label), ERROR)
+        key = label.lower().replace(" ", "_")
+        require(key not in fields and value.strip(), ERROR)
+        fields[key] = value.strip()
+    return fields
+
+
+def match_card(text, data, *, receipt):
+    """Return a receipt ID only after matching every field. Never fill in omitted values."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    kind = data["kind"]
+    title = HEADINGS[kind] + (" Receipt" if receipt else " Preview")
+    require(lines and lines[0] in (title, f"**{title}**"), ERROR)
+    actual = read_fields(lines[1:])
+    expected = {
+        "account": data["account"],
+        "account_id": data["account_id"],
+        **data["after"],
+    }
+    expected["saved" if receipt else "confirmation_required"] = "Yes"
+    if data["before"] is None:
+        expected["current"] = "None"
+    else:
+        require(
+            all(isinstance(v, str) and v != "(blank)" for v in data["before"].values()),
+            ERROR,
+        )
+        expected.update(
+            {
+                "current_" + key: value or "(blank)"
+                for key, value in data["before"].items()
+            }
+        )
+    rid = ""
+    if kind == "pulse":
+        expected["period"] = data["target"]["period"]
+    elif kind == "barrier":
+        if receipt:
+            rid = actual.pop("barrier_id", "")
+            require(rid, ERROR)
+    else:
+        key = "plan_id" if kind == "plan_update" else "barrier_id"
+        rid = actual.get(key, "")
+        expected[key] = data["target"]["record_id"]
+    require(actual == expected, ERROR)
+    return rid if receipt else ""

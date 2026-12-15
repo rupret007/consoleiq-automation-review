@@ -5,71 +5,82 @@
       "replaced": {
         "account": 0,
         "assistant": 0,
+        "branch": 0,
         "contact": 0,
         "home": 0,
         "host": 0,
-        "record": 0
+        "record": 0,
+        "sandbox": 0
       },
-      "sha256": "fa564894458848d46e25698b08e56fbce1fe6ca082c257f1bb5dbd0b2c56fb14"
+      "sha256": "9c76106f2180adc7bbd01c94212f1eabc6aa3ec90f691b6fd891e674d9daeb64"
     },
     "source/.cursor/mcp.json.txt": {
       "excerpt": false,
       "replaced": {
         "account": 0,
         "assistant": 0,
+        "branch": 0,
         "contact": 0,
         "home": 0,
         "host": 0,
-        "record": 0
+        "record": 0,
+        "sandbox": 0
       },
-      "sha256": "ca96f861b13c28ea98c25d29ca70f72d8a1267c547e80036a74fbbf8a654430a"
+      "sha256": "98b850e5767f629145f3059f3c12d03711e3f5bc08a55f00f256ff9151331f24"
     },
     "source/TEAM_PLAYBOOK.md.txt": {
       "excerpt": true,
       "replaced": {
         "account": 0,
         "assistant": 0,
+        "branch": 0,
         "contact": 0,
         "home": 0,
         "host": 0,
-        "record": 0
+        "record": 0,
+        "sandbox": 0
       },
-      "sha256": "b7cb860c5f7ace66156dfa3d94f415baeef5c305a8783ee5de72b94fe2d3d09b"
+      "sha256": "a89847de6de5d858baeb0714aaaddf38064049c6d3af565201ce3c72478bbafa"
     },
     "source/csconsole_myagent/local_app.py.txt": {
       "excerpt": true,
       "replaced": {
         "account": 0,
         "assistant": 0,
+        "branch": 0,
         "contact": 0,
         "home": 0,
         "host": 0,
-        "record": 0
+        "record": 0,
+        "sandbox": 0
       },
-      "sha256": "47ddd9a3c00aa99977d540eb12f38ed437568e8fdbfae8cd4feca038b09536a7"
+      "sha256": "12077a0f75c5eafd4764283fbc764d654c28a83c267bcb43bcacfed7a68691ad"
     },
-    "source/docs/UNIFIED_BROWSER_GOAL.md.txt": {
+    "source/docs/RECORD_CARD_GOAL.md.txt": {
       "excerpt": false,
       "replaced": {
         "account": 0,
         "assistant": 0,
+        "branch": 0,
         "contact": 0,
         "home": 0,
         "host": 0,
-        "private_context": 1,
-        "record": 0
+        "record": 0,
+        "sandbox": 0
       },
-      "sha256": "8f47f22e14bd53a20743b18a4d1a98fd42411d4b9643621ddae970296d26264d"
+      "sha256": "80f92ec0fc58b9b3d2a07352d28f4ee9c68557cb23cadbf3f175840b0712de4e"
     },
     "source/scripts/automation_mcp.py.txt": {
       "excerpt": false,
       "replaced": {
         "account": 0,
         "assistant": 0,
+        "branch": 0,
         "contact": 0,
         "home": 0,
         "host": 0,
-        "record": 0
+        "record": 0,
+        "sandbox": 0
       },
       "sha256": "a37819fb0d6ef24d8b0d2998cee8269098bf0bca681e4aa9897e4cb40697ad3a"
     },
@@ -78,82 +89,152 @@
       "replaced": {
         "account": 0,
         "assistant": 0,
+        "branch": 0,
         "contact": 0,
         "home": 0,
         "host": 0,
-        "record": 0
+        "record": 0,
+        "sandbox": 0
       },
-      "sha256": "92896cbbf35e2b3e04e0dddd9ebd04e890221833955c44c10f723c12f89b232e"
+      "sha256": "e26d66b5abc5a3fe34799dd3183adf85cab2c051d01de45e4c195a7cc6a0b4da"
     },
     "source/scripts/browser_transport.py.txt": {
       "excerpt": false,
       "replaced": {
         "account": 0,
         "assistant": 0,
+        "branch": 0,
         "contact": 0,
         "home": 0,
         "host": 0,
-        "record": 0
+        "record": 0,
+        "sandbox": 0
       },
-      "sha256": "da7c68e95b003e0e668d910bd147d47174e2a4e6f591e97ec31ec7c1caaeae69"
+      "sha256": "256f70f411ce8ef75337262a0c3eb2d692adce346af43cef910833fe96478a41"
     },
     "source/scripts/browser_workflow.py.txt": {
       "excerpt": false,
       "replaced": {
         "account": 0,
         "assistant": 0,
+        "branch": 0,
         "contact": 0,
         "home": 0,
         "host": 0,
-        "record": 0
+        "record": 0,
+        "sandbox": 0
       },
       "sha256": "3705cebf81aa1e3687abd6626a2d9efc1ca734e6230aacfbafe1af29cc3285ba"
+    },
+    "source/scripts/cockpit_plan.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "branch": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0,
+        "sandbox": 0
+      },
+      "sha256": "415c5d28005a702bdfa02c19ccf381baa0b8c9f4827ce5ea1e2eaea76a4ca1fd"
+    },
+    "source/scripts/cockpit_records.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "branch": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0,
+        "sandbox": 0
+      },
+      "sha256": "72303b0101b8f87529fd55aec0e5d086e27b85448bb350514054c9e0d7488648"
     },
     "source/scripts/controlled_tab.py.txt": {
       "excerpt": false,
       "replaced": {
         "account": 0,
         "assistant": 0,
+        "branch": 0,
         "contact": 0,
         "home": 0,
         "host": 0,
-        "record": 0
+        "record": 0,
+        "sandbox": 0
       },
-      "sha256": "d6356045f290ab6a359027461a73e1f0f66f0c2433f36506a078cb668fb2ed94"
+      "sha256": "bf23f24f4a9d86590075626e9f20a16c5a0e735f07732c131c5cfe44bbf4ff15"
     },
     "source/scripts/guided_browser.py.txt": {
       "excerpt": false,
       "replaced": {
         "account": 1,
         "assistant": 0,
+        "branch": 0,
         "contact": 0,
         "home": 0,
-        "host": 2,
-        "record": 0
+        "host": 0,
+        "record": 0,
+        "sandbox": 0
       },
-      "sha256": "43546218513140275817220715ce629160fcbc3332c2c880c5d3ee2d56073eaf"
+      "sha256": "05ae5a4129d2d07a64c14a35ba99b99fcf4aeea7193d9b22fc876167f34f4a83"
     },
     "source/scripts/plan_review.py.txt": {
       "excerpt": false,
       "replaced": {
         "account": 0,
         "assistant": 0,
+        "branch": 0,
         "contact": 0,
         "home": 0,
-        "host": 1,
-        "record": 0
+        "host": 2,
+        "record": 0,
+        "sandbox": 0
       },
-      "sha256": "c0ad388c6bd509e4ca0e052596c7dc298c19b49d9929a6e37dd1a472ccd0d282"
+      "sha256": "06bf489c90c91dc6ad8df6ab613613a8efa1e5f31daab572980d5ca2d5826f1c"
+    },
+    "source/scripts/record_cards.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "branch": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0,
+        "sandbox": 0
+      },
+      "sha256": "9b756731e85d8a0a5106b8983e483b23804f881d70de91a367e34c2d5e1916ab"
+    },
+    "source/scripts/record_fixture.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "branch": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0,
+        "sandbox": 0
+      },
+      "sha256": "e38957b2abcfe42d85c25b44168e7ebd395a5577c30da56d2c431826a92762a9"
     },
     "source/scripts/run_controller.py.txt": {
       "excerpt": false,
       "replaced": {
         "account": 0,
         "assistant": 0,
+        "branch": 0,
         "contact": 0,
         "home": 0,
         "host": 0,
-        "record": 0
+        "record": 0,
+        "sandbox": 0
       },
       "sha256": "ab12b95e2afef72042659ec04e231b2524544fd18e9817c283853c3d7aea011c"
     },
@@ -162,26 +243,72 @@
       "replaced": {
         "account": 0,
         "assistant": 1,
+        "branch": 0,
         "contact": 0,
         "home": 0,
         "host": 0,
-        "record": 1
+        "record": 0,
+        "sandbox": 0
       },
       "sha256": "e037892b97a3052fc84528f274bbff09eed1ec694eb8767b585b91958eb7ee52"
+    },
+    "source/tests/test_cockpit_plan.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "branch": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0,
+        "sandbox": 0
+      },
+      "sha256": "a708165538ed579df0e1f80b2b5c2c3e31f3b6d5906d5e3d318c0c57ef76c22c"
+    },
+    "source/tests/test_cockpit_records.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "branch": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0,
+        "sandbox": 0
+      },
+      "sha256": "fef95edd5f23b846d8a6a5471372b7b707b08477ff49b9d2c3790b533cc18211"
     },
     "source/tests/test_guided_browser.py.txt": {
       "excerpt": false,
       "replaced": {
         "account": 0,
         "assistant": 0,
+        "branch": 0,
         "contact": 0,
         "home": 0,
         "host": 0,
-        "record": 1
+        "record": 0,
+        "sandbox": 0
       },
       "sha256": "1cee64e517ac187df5d509729ba0e45fd0f64da814d19ecf12748d967c7f4de9"
+    },
+    "source/tests/test_record_cards.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "branch": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0,
+        "sandbox": 0
+      },
+      "sha256": "9cca0d1c7e1c22698e6082b12d0d5f9e095d989b474997c1e1c010ac0df73d24"
     }
   },
-  "source": "0064a54130dac43eb3f8ecf40d6ab0df3f716b51",
-  "status": "Sanitized static review only. Source revision identifies the implementation. No private Git history included."
+  "source": "21ff9b676f7d316c9db009c2cea764886a9c848e",
+  "status": "Sanitized static review. Text only. No private history or executable distribution."
 }

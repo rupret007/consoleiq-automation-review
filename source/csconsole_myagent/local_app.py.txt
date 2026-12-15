@@ -11173,8 +11173,15 @@
 
 
 
+
+
+
+
+
+
 const GUIDE = { epoch: 0, session: "", busy: false, modes: [], folder: "" };
 function guideEnd() {
+  GUIDE.decision=null;
   ++GUIDE.epoch;
   const session = GUIDE.session;
   GUIDE.session = "";
@@ -11186,10 +11193,220 @@ function guideEnd() {
   }
 }
 
+function planEditor(box, r) {
+  const m=r.model, saved=GUIDE.decision || {};
+  const form=el("form","plan-editor");
+  form.onsubmit=e=>e.preventDefault();
+  box.append(form);
+  const grid=()=>el("div","plan-grid");
+  function button(text,run) {
+    const b=el("button","btn-secondary btn-sm",text);
+    b.type="button"; b.onclick=run; return b;
+  }
+  function field(parent,label,value="",type="text",choices=null) {
+    const wrap=el("label","",label);
+    const node=el(choices?"select":"input","");
+    if (choices) {
+      node.append(new Option("Choose…",""));
+      for (const c of choices) node.append(new Option(c,c));
+    } else node.type=type;
+    node.required=true;
+    node.autocomplete="off";
+    node.value=value;
+    wrap.append(node); parent.append(wrap);
+    return node;
+  }
+  function check(text,selected=false) {
+    const label=el("label","guide-child");
+    const input=el("input","");
+    input.type="checkbox"; input.checked=selected;
+    label.append(input,el("span","",text)); form.append(label);
+    return input;
+  }
+  if (r.feedback) {
+    const error=el("p","error-text",r.feedback);
+    error.setAttribute("role","alert"); form.append(error);
+  }
+  form.append(el("h4","","1 · Choose related interactions"),
+    el("p","muted",m.window.start+" – "+m.window.end+" · "+m.touches.length+" interactions · "+m.cases.length+" cases"));
+  const info=el("details","");
+  info.append(el("summary","","Review account records and cases"));
+  for (const [name,rows] of Object.entries({...m.existing,cases:m.cases})) {
+    info.append(el("h4","",name+" ("+rows.length+")"));
+    for (const row of rows) info.append(el("p","",Object.values(row).filter(Boolean).join(" · ")));
+  }
+  form.append(info);
+  for (const w of m.warnings) form.append(el("p","muted",w));
+  const selected=m.touches.map(t=>check([t.date,t.title,t.summary,t.next_step,t.next_step_owner,t.next_step_due].filter(Boolean).join(" · "),saved.include?.includes(t.id)));
+  const chosen=()=>m.touches.filter((t,i)=>selected[i].checked);
+  const exclude=field(form,"Reason for setting the other interactions aside",saved.exclusion);
+  const update=()=>{
+    exclude.required=chosen().length!==m.touches.length;
+    exclude.parentElement.hidden=!exclude.required;
+    selected[0].setCustomValidity(chosen().length?"":"Choose at least one interaction.");
+  };
+  selected.forEach(input=>input.onchange=update); update();
+  form.append(el("h4","","2 · Draft one plan"),
+    el("p","muted","Draft from the first selected summary and up to five distinct next steps. Review dates, ownership and wording. All actions use the Cisco owner below."));
+  const fields={}, g=grid();
+  for (const [key,label,options] of [
+    ["owner","Cisco owner"],["target_date","Target date"],["product","Owned product",m.products],
+    ["template","Template",m.templates],["action_type","Action type",m.types],["action_sub_type","Subtype",m.subtypes],
+    ["priority","Priority",["High","Medium","Low"]],["reason","Reason"]]) {
+    fields[key]=field(g,label,saved[key],key==="target_date"?"date":"text",options);
+    fields[key].id="draft-"+key;
+  }
+  const children=el("div",""), actions=[];
+  const add=button("Add action",()=>addRow({}));
+  function addRow(item) {
+    if (actions.length>=5) return;
+    const row=grid();
+    row.classList.add("draft-action");
+    const data={action:field(row,"Action (80 characters)",item.action),due_date:field(row,"Due date",item.due_date,"date"),notes:field(row,"Notes (optional)",item.notes)};
+    data.notes.required=false;
+    data.action.maxLength=80;
+    actions.push(data);
+    row.append(button("Remove action",()=>{actions.splice(actions.indexOf(data),1); row.remove();add.disabled=false;}));
+    children.append(row); add.disabled=actions.length>=5;
+  }
+  const suggest=button("Draft from selection",()=>{
+    const rows=chosen();
+    if (!rows.length) {selected[0].reportValidity();return;}
+    if ((fields.plan_name.value||fields.description.value||actions.some(a=>Object.values(a).some(v=>v.value))) &&
+        !window.confirm("Replace the title, summary, target date and action rows with suggestions?")) return;
+    fields.plan_name.value=rows[0].title;
+    fields.description.value=rows[0].summary;
+    actions.length=0;children.replaceChildren();
+    const names=new Set();
+    for (const t of rows) {
+      if (t.next_step && !names.has(t.next_step) && actions.length<5) {
+        names.add(t.next_step);
+        addRow({action:t.next_step,due_date:t.next_step_due});
+      }
+    }
+    fields.target_date.value=actions.map(a=>a.due_date.value).sort().pop()||"";
+    if (!actions.length) addRow({});
+  });
+  suggest.id="draft-suggest";
+  form.append(suggest);
+  fields.plan_name=field(form,"Plan name (80 characters)",saved.plan_name);
+  fields.plan_name.maxLength=80;
+  fields.description=field(form,"Description (255 characters)",saved.description);
+  fields.description.maxLength=255;
+  form.append(g,children,add);
+  for (const row of saved.items||[{}]) addRow(row);
+  form.append(el("h4","","3 · Check coverage and exceptions"));
+  if (m.candidates.length) form.append(el("p","muted","This path stages one plan only. If a candidate needs a new barrier, stop here and review it separately. Explain each exclusion below."));
+  const basis=m.candidates.map((c,i)=>field(form,"Why exclude "+c.title+"? "+c.linked_sr_numbers.join(", "),saved.barrier_basis?.[i]));
+  const reviewed=check("I checked coverage, existing records, ownership and exclusions. These actions belong in one plan.");
+  reviewed.required=true;
+  return ()=>{
+    if (!form.reportValidity()) return null;
+    if (!actions.length) {runsNote("guide-status","Add at least one action.","error-text");return null;}
+    const values=obj=>Object.fromEntries(Object.entries(obj).map(([k,node])=>[k,node.value]));
+    return {...values(fields),items:actions.map(values),include:chosen().map(t=>t.id),exclusion:exclude.value,
+      barrier_basis:basis.map(n=>n.value),reviewed:reviewed.checked};
+  };
+}
+
+function compareRecord(box,raw) {
+  const d=JSON.parse(raw);
+  const labels={barrier:"Create adoption barrier",resolve:"Resolve adoption barrier",plan_update:"Update Action Plan",pulse:"Submit permanent Customer Pulse"};
+  const section=el("section","record-compare");
+  section.append(el("h4","",labels[d.kind]),el("p","",[d.account,d.target.record_id,d.target.period].filter(Boolean).join(" · ")));
+  const table=el("table","");
+  const header=table.createTHead().insertRow();
+  for(const title of ["Field","Current","Proposed"]) header.append(el("th","",title));
+  const body=table.createTBody();
+  for(const [key,value] of Object.entries(d.after)) {
+    const row=body.insertRow();
+    const label=key==="sr"?"TAC SR":key.replaceAll("_"," ").replace(/^./,s=>s.toUpperCase());
+    row.append(el("th","",label),el("td","",d.before?.[key]||"—"),el("td","",value));
+    if(value!==d.before?.[key]) row.className="changed";
+  }
+  section.append(table);
+  if(d.evidence) section.append(el("p","","Production evidence · "+d.evidence));
+  if(d.kind==="pulse") section.append(el("p","","Permanent submission · "+d.submitted_by+" · "+d.submission_date));
+  const detail=el("details","");
+  detail.append(el("summary","","View full review data"),el("pre","",raw));
+  section.append(detail);
+  box.append(section);
+}
+function recordEditor(box,r) {
+  const m=r.model,op=r.operation, saved=GUIDE.decision?.operation===op?GUIDE.decision:{};
+  const form=el("form","plan-editor"), grid=el("div","plan-grid"), fields={};
+  form.onsubmit=e=>e.preventDefault();
+  box.append(form);
+  if (r.feedback) form.append(el("p","error-text",r.feedback));
+  const sources=el("details","");
+  sources.append(el("summary","","Review evidence and existing records"),el("pre","",JSON.stringify({cases:m.cases,touches:m.touches,warnings:m.warnings,...m.existing},null,2)));
+  form.append(sources,grid);
+  function input(key,label,choices=null,type="text",value="") {
+    const wrap=el("label","",label), node=el(choices?"select":"input","");
+    node.id="record-"+key;
+    if (choices) {
+      node.append(new Option("Choose…",""));
+      for(const c of choices) node.append(new Option(c.title||c,c.record_id||c.id||c));
+    } else node.type=type;
+    node.required=type!=="checkbox";
+    node.autocomplete="off";
+    if(type!=="checkbox") node.value=saved[key]??value;
+    wrap.append(node);grid.append(wrap);fields[key]=node;
+    return node;
+  }
+  const check=(key,label)=>input(key,label,null,"checkbox");
+  if(op==="pulse") {
+    form.prepend(el("p","","A pulse is permanent. Confirm the active fiscal quarter and your display name. This cannot be undone."));
+    input("product","Owned product",m.products);
+    input("color","Customer health",m.colors);
+    input("category","Category",m.categories);
+    input("period","Active period (Q2 FY27)",null,"text",r.mode==="rehearsal"?"Q2 FY27":"");
+    input("submitted_by","Submitted by",null,"text",r.mode==="rehearsal"?"Pat Example":"");
+    input("comment","Health rationale (255 characters)").maxLength=255;
+    check("stable","Production is stable (required for Green)");
+    check("supersede","Supersede a prior pulse for this product and period");
+    check("permanent","I understand this submission is permanent");
+  } else if(op==="barrier") {
+    input("candidate","Uncovered issue",m.candidates.filter(c=>!c.already_covered));
+    input("product","Owned product",m.products);
+    input("severity","Severity",m.severities);
+    input("reason","Barrier reason",m.reasons);
+    input("description","Customer impact and blocked workflow").maxLength=255;
+    check("blocked","I verified a current adoption blocker and checked for duplicates");
+  } else {
+    const plan=op==="plan_update", rows=plan?m.plans.filter(x=>m.statuses.includes(x.status)):m.barriers.filter(x=>x.status==="Open");
+    const picker=input("record_id",plan?"Existing Action Plan":"Open adoption barrier",rows.map(x=>({...x,title:x.title+" · "+x.record_id})));
+    const current=el("pre","");
+    form.append(current);
+    if(plan) {
+      input("status","Plan status",m.statuses);
+      input("target_date","Target date",null,"date");
+    } else {
+      input("evidence","Production observation and acceptance evidence");
+      check("deployed","Fix deployed in production");
+      check("stable","48 hours clean including peak traffic");
+      check("accepted","Customer confirmed recovery");
+    }
+    input("description","Updated description (255 characters)").maxLength=255;
+    function select(reset) {
+      const row=rows.find(x=>x.record_id===picker.value);
+      current.textContent=row?JSON.stringify(row,null,2):"Select a record to compare current values.";
+      if(reset) {
+        for(const key of ["status","target_date","description"]) if(fields[key]) fields[key].value=row?.[key]||"";
+        for(const node of Object.values(fields)) if(node.type==="checkbox") node.checked=false;
+        if(fields.evidence) fields.evidence.value="";
+      }
+    }
+    picker.onchange=()=>select(true);select(false);
+  }
+  check("reviewed","I reviewed the evidence, account, product and proposed change").required=true;
+  return ()=>form.reportValidity()?{operation:op,...Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.type==="checkbox"?v.checked:v.value]))}:null;
+}
 async function guideStep(args) {
   if (GUIDE.busy) return;
   if (args.action === "start") {
     if (GUIDE.session) return;
+    GUIDE.decision=null;
     GUIDE.folder = RUNS.current;
   }
   GUIDE.busy = true;
@@ -11205,6 +11422,7 @@ async function guideStep(args) {
       return;
     }
     GUIDE.busy = false;
+    if (r.terminal || r.phase==="staged") GUIDE.decision=null;
     GUIDE.session = r.terminal ? "" : (r.session || GUIDE.session);
     if (!r.ok) {
       runsNote("guide-status", r.message || "Stopped. Verify the ledger before continuing.", "error-text");
@@ -11219,14 +11437,23 @@ async function guideStep(args) {
       for (const row of r.queue) queue.appendChild(el("p","muted",row.id+" · "+row.state));
       box.appendChild(queue);
     }
-    if (r.detail) box.append(el("p","section-kicker","Assistant response · review as data"),el("pre","",r.detail));
-    const label = {evidence:"Send evidence request",request:"Send plan request",preview:"Confirm selected group",lookup:"Send read-only lookup",verify:"Accept lookup and update ledger",connect:"Continue to draft"};
-    if (r.phase in label && !["connect","verify"].includes(r.phase)) box.append(el("p","section-kicker","Exact outgoing text"));
+    if (r.phase==="record_stage") compareRecord(box,r.detail);
+    else if (r.detail) box.append(el("p","section-kicker",r.terminal || ["staged","stage_plan","baseline"].includes(r.phase) ? "Review notes" : "Assistant response · review as data"),el("pre","",r.detail));
+    const label = {record_draft:"Review local change",record_stage:"Stage locally",record_staged:"Prepare fresh lookup",record_preflight:"Send read-only preflight",record_request:"Send change request",record_preview:"Confirm this change",record_lookup:"Send verification lookup",record_verify:"Accept lookup and check ledger",baseline:"Send read-only baseline request",draft:"Preview local command",stage_plan:"Stage locally only",staged:"Paste into assistant without sending",reauth:"Recheck signed-in tabs",evidence:"Send evidence request",request:"Send plan request",preview:"Confirm selected group",lookup:"Send read-only lookup",verify:"Accept lookup and update ledger",connect:"Continue to draft"};
+    if (["request","baseline","lookup","evidence","preview","stage_plan","record_stage","record_request","record_preflight","record_lookup","record_preview"].includes(r.phase)) box.append(el("p","section-kicker","Exact outgoing text"));
     box.append(el("pre","",r.text));
     box.closest("details").scrollIntoView({block:"nearest"});
     if (r.terminal) {
       if (r.mode!=="rehearsal") box.append(el("p","muted","Refresh the run list to review the updated ledger."));
       return;
+    }
+    const decision=r.phase==="draft" ? planEditor(box,r) : r.phase==="record_draft"?recordEditor(box,r):null;
+    const nextPulse=el("input","");
+    if(r.next_pulse) {
+      const holder=el("label","guide-child");
+      nextPulse.type="checkbox";nextPulse.id="record-next";
+      holder.append(nextPulse,el("span","","After verification, draft a separate permanent Customer Pulse"));
+      box.append(holder);
     }
     const controls = [];
     if (r.children.length) box.append(el("p","","Review each staged action. A dash in the preview means the date still needs verification. Decline the entire group if any action is wrong."));
@@ -11256,10 +11483,26 @@ async function guideStep(args) {
     update();
     approve.onclick = () => {
       if (epoch !== GUIDE.epoch || GUIDE.folder !== RUNS.current || approve.disabled) return;
+      if (decision) {
+        const data=decision();
+        if (!data) return;
+        GUIDE.decision=data;
+      }
       approve.disabled=true;
-      guideStep({action:"approve",session:r.session,approval:r.approval,account:name.value,children:controls.map((c,i)=>i+1)});
+      guideStep({action:"approve",session:r.session,approval:r.approval,account:name.value,children:controls.map((c,i)=>i+1),next_pulse:nextPulse.checked,decision:decision?GUIDE.decision:undefined});
     };
     const actions = el("div","runs-toolbar");
+    if (r.phase==="stage_plan" || r.phase==="record_stage") {
+      const edit=el("button","btn-secondary",r.phase==="stage_plan"?"Edit plan":"Edit change");
+      edit.id="guide-edit";edit.type="button";
+      edit.onclick=()=>{
+        if (epoch!==GUIDE.epoch || GUIDE.folder!==RUNS.current || approve.disabled) return;
+        guideStep({action:"approve",session:r.session,approval:r.approval,account:name.value,edit:true});
+      };
+      edit.disabled=true;
+      name.addEventListener("input",()=>{edit.disabled=approve.disabled;});
+      actions.append(edit);
+    }
     actions.append(approve,stop);
     box.append(line,actions);
   } catch {
@@ -11271,7 +11514,14 @@ async function guideStep(args) {
 
 function wireGuide() {
   const panel = document.getElementById("guide-panel");
+  for(const [id,mode] of [["record-demo","rehearsal"],["record-work","evidence"]]) {
+    document.getElementById(id).onclick=()=>guideStep({action:"start",mode,compose:true,operation:document.getElementById("record-operation").value,
+      start:document.getElementById("guide-start").value,end:document.getElementById("guide-end").value});
+  }
   document.getElementById("guide-demo").onclick=()=>guideStep({action:"start",mode:"rehearsal"});
+  document.getElementById("guide-compose").onclick=()=>guideStep({action:"start",mode:"rehearsal",compose:true});
+  document.getElementById("guide-build").onclick=()=>guideStep({action:"start",mode:"evidence",compose:true,
+    start:document.getElementById("guide-start").value,end:document.getElementById("guide-end").value});
   document.getElementById("guide-read").onclick=()=>guideStep({action:"start",mode:"evidence",
     start:document.getElementById("guide-start").value,end:document.getElementById("guide-end").value});
   panel.ontoggle=async()=>{
@@ -16027,16 +16277,39 @@ function wireGuide() {
 
 
 
+
+
+
+
+
+
+
+
+
+
       <details id="guide-panel" class="qa-card">
         <summary><strong>Guided browser review</strong> · Playwright MCP</summary>
         <p class="muted">Rehearse one plan with fictional data in a temporary browser. Each step needs a new approval. Sessions expire after five minutes of inactivity.</p>
         <button type="button" id="guide-demo" class="btn-secondary btn-sm">Start fictional rehearsal</button>
+        <button type="button" id="guide-compose" class="btn-primary btn-sm">Build a fictional plan from evidence</button>
+        <p class="muted">Choose interactions, draft actions and stage one plan locally. Review each browser send separately.</p>
+        <label>Record operation
+          <select id="record-operation">
+            <option value="plan_update">Update existing Action Plan</option>
+            <option value="barrier">Create adoption barrier</option>
+            <option value="resolve">Resolve barrier after production acceptance</option>
+          </select>
+        </label>
+        <button type="button" id="record-demo" class="btn-primary btn-sm">Rehearse record change</button>
+        <p class="muted">Draft a permanent Customer Pulse after verifying a plan update or new barrier, or from checked work in the sandbox ledger.</p>
         <div id="guide-work" hidden>
+          <button type="button" id="record-work" class="btn-secondary btn-sm">Collect sandbox evidence for selected change</button>
           <p>Work sandbox only. Select an eligible ledger entry below or request evidence in a new sandbox run.</p>
           <div class="runs-toolbar">
             <label>Start <input type="date" id="guide-start"></label>
             <label>End <input type="date" id="guide-end"></label>
-            <button type="button" class="btn-secondary btn-sm" id="guide-read">Review MyAgent request</button>
+            <button type="button" class="btn-secondary btn-sm" id="guide-read">Evidence only</button>
+            <button type="button" class="btn-primary btn-sm" id="guide-build">Collect evidence and build a plan</button>
           </div>
         </div>
         <p id="guide-status" role="status" class="muted"></p>

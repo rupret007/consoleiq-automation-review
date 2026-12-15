@@ -1,0 +1,265 @@
+"""Offline plan composition, review and staging through the cockpit."""
+
+import json
+import os
+import threading
+from unittest.mock import Mock
+
+import pytest
+
+from csconsole_myagent import local_app
+from scripts import cockpit_plan
+from scripts import guided_browser as guided
+from scripts.browser_workflow import Stop
+
+
+@pytest.mark.skipif(
+    os.getenv("CONSOLEIQ_TEST_GUIDED") != "1",
+    reason="Opt-in loopback browser and Chromium",
+)
+def test_plan_builder_without_cursor(tmp_path, monkeypatch):
+    from playwright.sync_api import expect, sync_playwright
+
+    monkeypatch.delenv("CONSOLEIQ_BROWSER_MODE", raising=False)
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(tmp_path))
+    monkeypatch.setenv("npm_config_offline", "true")
+    srv = local_app.create_app_server(port=0, idle_seconds=0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=os.getenv("CHROME_PATH"))
+            page = browser.new_page()
+            errors = []
+            page.on("pageerror", errors.append)
+            page.set_default_timeout(45000)
+            page.goto(f"http://127.0.0.1:{srv.server_port}/?tab=runs")
+            page.click("#guide-panel summary")
+            page.click("#guide-compose")
+            edited = False
+            for step in [
+                "connect",
+                "evidence",
+                "baseline",
+                "draft",
+                "stage_plan",
+                "draft",
+                "stage_plan",
+                "staged",
+                "request",
+                "preview",
+                "lookup",
+                "verify",
+                "complete",
+            ]:
+                expect(page.locator("#guide-status")).to_contain_text(
+                    "· " + step, timeout=45000
+                )
+
+                if step == "complete":
+                    break
+                name = page.locator("#guide-name")
+                name.fill("BU - ACME ENTERPRISE CORP")
+                if step == "draft":
+                    if not edited:
+                        page.locator(".plan-editor input[type=checkbox]").first.check()
+                        page.get_by_label("Reason for setting").fill(
+                            "Unrelated milestone"
+                        )
+                        page.click("#draft-suggest")
+                        page.fill("#draft-owner", "Pat Example")
+                        page.fill("#draft-reason", "Review migration")
+                        for key, value in [
+                            ("product", "Webex Contact Center"),
+                            ("template", "Adoption - General"),
+                            ("priority", "High"),
+                            ("action_type", "De-Risk"),
+                            ("action_sub_type", "Software"),
+                        ]:
+                            page.select_option("#draft-" + key, label=value)
+                        for basis in page.get_by_label("Why exclude").all():
+                            basis.fill(
+                                "Already tracked separately for this fictional drill"
+                            )
+                    else:
+                        assert (
+                            page.locator("#draft-owner").input_value() == "Pat Example"
+                        )
+                        page.get_by_label("Plan name (80").fill("Edited milestone")
+                    page.locator(".plan-editor input[type=checkbox]").last.check()
+                if step == "stage_plan":
+                    assert not srv._browser_host.active.entries()
+                    if not edited:
+                        edited = True
+                        page.click("#guide-edit")
+                        continue
+                    assert "Edited milestone" in page.inner_text("#guide-turn")
+                if step == "staged":
+                    assert "Staged locally" in page.inner_text("#guide-turn")
+                    session = srv._browser_host.active
+                    assert session.queue[0]["state"] == "staged"
+                    assert not session.tab.probe()["text"]
+                if step == "preview":
+                    assert page.is_disabled("#guide-approve")
+                    boxes = page.locator(".guide-child input")
+                    assert boxes.count() == 1
+                    for box in boxes.all():
+                        box.check()
+                page.click("#guide-approve")
+            assert "Ledger checked" in page.inner_text("#guide-turn")
+            assert not errors
+            browser.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.fixture
+def ready(tmp_path):
+    account = "Example"
+    start, end = "2026-12-01", "2026-12-07"
+    kit = guided.kit
+    raw = {k: [] for k in kit.BASELINE_LISTS}
+    raw.update(
+        account=account,
+        account_id="example",
+        templates=["General"],
+        owned_products=["Webex Contact Center"],
+        complete=True,
+        truncated=False,
+    )
+    base = cockpit_plan.read_baseline(json.dumps(raw), account, "example")
+    kit.write_json(kit.baseline_path(tmp_path, account), base)
+    kit.write_json(tmp_path / "evidence.json", {})
+    kit.write_json(
+        kit.check_path(tmp_path, account, start, end),
+        {
+            "account": account,
+            "window": {"start": start, "end": end},
+            "ok": True,
+            "touches": [
+                {"id": "T1", "date": start, "title": "Rollout"},
+                {"id": "T2", "date": end, "title": "Calendar"},
+            ],
+            "barrier_mode": True,
+            "candidates": [{"id": "c1", "title": "Example issue"}],
+            "cases": [],
+            "warnings": [],
+        },
+    )
+    form = {
+        "reviewed": True,
+        "owner": "Pat Example",
+        "include": ["T1"],
+        "exclusion": "Routine",
+        "barrier_basis": ["Existing barrier"],
+        "plan_name": "Verify deployment",
+        "priority": "High",
+        "product": "Webex Contact Center",
+        "template": "General",
+        "reason": "Review deployment",
+        "description": "Monitor peak day",
+        "target_date": "2026-12-12",
+        "action_type": "De-Risk",
+        "action_sub_type": "Software",
+        "items": [{"action": "Check status", "due_date": "2026-12-11", "notes": ""}],
+    }
+    return cockpit_plan.PlanReview(tmp_path, account, "example", start, end), form
+
+
+def test_reject_wrong_or_incomplete_baseline(ready):
+    review, _ = ready
+    for changes in (
+        {"account_id": "other"},
+        {"account": "Other"},
+        {"truncated": True},
+        {"complete": False},
+        {"owned_products": []},
+        {
+            "plans": [
+                {"title": "Plan", "record_id": "example", "target_date": "2026-12-01"}
+            ]
+        },
+    ):
+        with pytest.raises(Stop):
+            cockpit_plan.read_baseline(
+                json.dumps({**review.base, "account_id": "example", **changes}),
+                review.account,
+                review.aid,
+            )
+
+
+def test_preview_rejects_unreviewed_or_inconsistent_decisions(ready):
+    review, form = ready
+    for changes in (
+        {"reviewed": False},
+        {"include": []},
+        {"include": ["T1", "T1"]},
+        {"include": ["other"]},
+        {"exclusion": ""},
+        {"barrier_basis": []},
+        {"target_date": "2026-12-10"},
+        {"product": "Unknown"},
+        {"plan_name": "x" * 81},
+        {"plan_name": "One\nTwo"},
+        {"items": []},
+    ):
+        with pytest.raises(cockpit_plan.ReviewError):
+            review.preview({**form, **changes}, guided.guard_duplicates)
+    assert not guided.kit.all_messages(review.run)
+
+
+def test_changed_inputs_block_staging(ready):
+    review, form = ready
+    session = Mock(account=review.account, aid=review.aid, run=review.run)
+    session.text = review.preview(form, guided.guard_duplicates)
+    review.approved["plans"][0]["description"] = "Other"
+    with pytest.raises(Stop, match="changed"):
+        review.stage(session)
+    session.text = review.preview(form, guided.guard_duplicates)
+    review.paths[0].write_text('{"changed":true}')
+    with pytest.raises(Stop, match="changed"):
+        review.stage(session)
+    session.kit.assert_not_called()
+
+
+def test_read_mode_stages_once_without_invoking_browser(ready, tmp_path):
+    review, form = ready
+    s = guided.Session("standalone_cockpit", ["rehearsal", "evidence", "reconcile"])
+    s.review = review
+    s.mode = "evidence"
+    s.compose = True
+    s.account, s.aid = review.account, review.aid
+    s.run = tmp_path
+    s.temp = tmp_path
+    s.demo = False
+    s.tab = Mock()
+    s.expected = {}
+    # Route local kit operations to the disposable run without permitting a real path.
+    kit = s.kit
+
+    def simulate(*args):
+        s.demo = True
+        try:
+            return kit(*args)
+        finally:
+            s.demo = False
+
+    s.kit = simulate
+    with guided.run_controller.lease(tmp_path, s.owner) as s.key:
+        d = s.draft_offer()
+        preview = s.advance(
+            {"account": s.account, "approval": d["approval"], "decision": form}
+        )
+        assert preview["phase"] == "stage_plan" and not s.entries()
+        assert "Included · 2026-12-01 · Rollout" in preview["detail"]
+        assert "Set aside · 2026-12-07 · Calendar" in preview["detail"]
+        args = {"account": s.account, "approval": preview["approval"]}
+        result = s.advance(args)
+        assert result["terminal"] and result["phase"] == "complete"
+        assert s.queue == [{"id": s.mid, "state": "staged"}]
+        with pytest.raises(Stop, match="consumed"):
+            s.advance(args)
+        assert not s.tab.mock_calls
+        review.paths[0].write_text("changed")
+        with pytest.raises(Stop, match="changed"):
+            s.load_plan(s.mid, s.tip())

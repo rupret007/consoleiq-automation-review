@@ -1,0 +1,89 @@
+"""Boundary cases for plain or bold labels. An unknown card cannot approve a change."""
+
+import pytest
+
+from scripts.browser_workflow import Stop
+from scripts.record_cards import match_card
+
+DATA = {
+    "kind": "pulse",
+    "account": "Example",
+    "account_id": "fiction",
+    "target": {"product": "Cloud Contact Center", "period": "Q2 FY27"},
+    "before": None,
+    "after": {
+        "product": "Cloud Contact Center",
+        "color": "Yellow",
+        "category": "Adoption",
+        "comment": "Still blocked: transfer",
+    },
+}
+CARD = """**Customer Pulse Submission Preview**
+- **Account:** Example
+- **Account ID**: fiction
+Period: Q2 FY27
+Current: None
+Product: Cloud Contact Center
+Color: Yellow
+Category: Adoption
+Comment: Still blocked: transfer
+Confirmation Required: Yes"""
+
+
+def test_markdown_and_text_cards_have_separate_phases():
+    assert match_card(CARD, DATA, receipt=False) == ""
+    saved = CARD.replace("Preview", "Receipt").replace("Confirmation Required", "Saved")
+    assert match_card(saved, DATA, receipt=True) == ""
+    with pytest.raises(Stop):
+        match_card(saved, DATA, receipt=False)
+    with pytest.raises(Stop):
+        match_card(CARD, DATA, receipt=True)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        CARD.replace("fiction", "elsewhere"),
+        CARD.replace("FY27", "FY28"),
+        CARD.replace("Yellow", "Green"),
+        CARD.replace("Current: None", "Current Color: Green"),
+        CARD.replace("transfer", "transfers"),
+        CARD.replace("Yes", "No"),
+        CARD + "\ncolor: Yellow",
+        CARD + "\nConfirm twice",
+        CARD + "\nUnrelated: Also cancel",
+        CARD.replace("Product: Cloud Contact Center\n", ""),
+        CARD.replace("Cloud Contact Center", "Calling"),
+        CARD.replace("Current: None", ""),
+        CARD + "\n{}",
+        CARD.replace("Yes", "Yes\nSaved: Yes"),
+    ],
+)
+def test_conflicting_or_incomplete_preview_stops(bad):
+    with pytest.raises(Stop):
+        match_card(bad, DATA, receipt=False)
+
+
+def test_receipt_requires_target_and_original_description():
+    data = {
+        **DATA,
+        "kind": "plan_update",
+        "target": {"record_id": "id-A"},
+        "before": {"description": "Previous"},
+        "after": {"description": "New"},
+    }
+    card = """Action Plan Update Receipt
+Account: Example
+Account ID: fiction
+Plan ID: id-A
+Current Description: Previous
+Description: New
+Saved: Yes"""
+    assert match_card(card, data, receipt=True) == "id-A"
+    for bad in (
+        card.replace("id-A", "id-B"),
+        card.replace("Previous", "Other"),
+        card.replace("Saved: Yes", ""),
+    ):
+        with pytest.raises(Stop):
+            match_card(bad, data, receipt=True)

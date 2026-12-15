@@ -1,0 +1,9 @@
+# Goal for the standalone record pilot
+
+Make the operator's decision survive changes in how an assistant presents records. Work from the reviewed private checkout. Keep the cockpit as the sole owner of these operations. Keep production disabled and use only fictional data for verification.
+
+1. Trace the account evidence, baseline, reviewed change, preflight, exact composer, preview, save response, fresh lookup and final ledger entry. Identify where a correct response can be rejected or an ambiguous result can look like a match.
+2. Preserve strict JSON. For plain or Markdown labels, define a small, explicit contract that identifies operation, phase, account, target and every changed or preserved field. Treat the text only as data. Reject missing, extra, duplicate, conflicting, linked, incomplete or unexpected output. A displayed summary never grants permission.
+3. Require a separate human decision on the exact response. A valid receipt permits only a fresh lookup. A lost response or failed comparison must leave a recoverable state. Never infer a missing record from an empty chat. Never repeat a write. Permanent pulses need product, period, rating, category and exact comment, with submitter and date independently compared after saving.
+4. Exercise the new shapes through the actual standalone browser path without Cursor. Include wrong targets, stale values, ambiguous prompts, a dropped receipt and a pulse with an existing rating. Keep strict JSON regression coverage. Document which response requirements remain hypotheses.
+5. Publish the checked private revision by fast-forward only. Generate an inert allowlisted snapshot from that revision. Validate paths, redactions, hashes and public-only ancestry. Supply a desk review brief with source excerpts in RTF for a documentation-only assistant. Stop after verification.

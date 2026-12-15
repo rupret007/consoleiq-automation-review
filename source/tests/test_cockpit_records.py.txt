@@ -1,0 +1,385 @@
+"""Attended record workflows through the real loopback cockpit and MCP subprocess."""
+
+import json
+import os
+import threading
+
+import pytest
+
+from csconsole_myagent import local_app
+from scripts import cockpit_records as records
+from scripts.browser_workflow import Stop
+from scripts.record_fixture import RecordAssistant
+
+
+@pytest.mark.skipif(os.getenv("CONSOLEIQ_TEST_GUIDED") != "1", reason="Opt-in Chromium")
+@pytest.mark.parametrize("operation", ["plan_update", "resolve", "barrier"])
+def test_record_ui(tmp_path, monkeypatch, operation):
+    from playwright.sync_api import expect, sync_playwright
+
+    monkeypatch.setattr(RecordAssistant, "cards", True)
+    monkeypatch.delenv("CONSOLEIQ_BROWSER_MODE", raising=False)
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(tmp_path))
+    monkeypatch.setenv("npm_config_offline", "true")
+    srv = local_app.create_app_server(port=0, idle_seconds=0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as pw:
+            page = pw.chromium.launch(
+                executable_path=os.getenv("CHROME_PATH")
+            ).new_page()
+            errors = []
+            page.on("pageerror", errors.append)
+            page.set_default_timeout(45000)
+            page.goto(f"http://127.0.0.1:{srv.server_port}/?tab=runs")
+            page.click("#guide-panel summary")
+            page.select_option("#record-operation", operation)
+            page.click("#record-demo")
+            steps = [
+                "record_draft",
+                "record_stage",
+                "record_staged",
+                "record_preflight",
+                "record_request",
+                "record_preview",
+                "record_lookup",
+                "record_verify",
+            ]
+            for i, step in enumerate(
+                [
+                    "connect",
+                    "evidence",
+                    "baseline",
+                    *steps,
+                    *(steps if operation == "plan_update" else []),
+                    "complete",
+                ]
+            ):
+                expect(page.locator("#guide-status")).to_contain_text(
+                    "· " + step, timeout=45000
+                )
+                if step == "complete":
+                    break
+                pulse = i >= 11
+                if step == "record_draft":
+                    if pulse:
+                        for key in ("product", "category"):
+                            page.select_option("#record-" + key, index=1)
+                        page.select_option("#record-color", "Yellow")
+                        page.fill(
+                            "#record-comment", "Rollout pending production validation."
+                        )
+                        page.check("#record-permanent")
+                        page.check("#record-supersede")
+                    else:
+                        if operation == "barrier":
+                            for key in ("product", "reason", "severity", "candidate"):
+                                page.select_option("#record-" + key, index=1)
+                            page.check("#record-blocked")
+                        else:
+                            page.select_option("#record-record_id", index=1)
+                            if operation == "resolve":
+                                page.fill(
+                                    "#record-evidence",
+                                    "Customer sign-off after 48 clean hours.",
+                                )
+                                for key in ("accepted", "stable", "deployed"):
+                                    page.check("#record-" + key)
+                            else:
+                                page.fill("#record-target_date", "2026-12-25")
+                        page.fill(
+                            "#record-description",
+                            "Transfer validation after peak traffic review.",
+                        )
+                    page.check("#record-reviewed")
+                if step == "record_verify" and operation == "plan_update" and not pulse:
+                    page.check("#record-next")
+                if step == "record_stage":
+                    assert page.locator(".record-compare .changed").count() > 0
+                if step == "record_preview":
+                    assert "Confirmation Required: Yes" in page.inner_text("#guide-turn")
+                    session = srv._browser_host.active
+                    assert session.entries()[-1]["to"] == "sent_unconfirmed"
+                if step == "record_verify":
+                    assert session.entries()[-1]["to"] == "confirmed_unlinked"
+                page.fill("#guide-name", "BU - ACME ENTERPRISE CORP")
+                page.click("#guide-approve")
+            assert "checked" in page.inner_text("#guide-turn")
+            assert not errors
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.skipif(os.getenv("CONSOLEIQ_TEST_GUIDED") != "1", reason="Opt-in Chromium")
+def test_disconnect_after_save_reconciles_without_replay(monkeypatch):
+    import time
+    from unittest.mock import Mock
+
+    from scripts.guided_browser import Session
+
+    s = Session("standalone_cockpit")
+
+    def advance(turn, **kwargs):
+        return s.advance(dict(account=s.account, approval=turn["approval"], **kwargs))
+
+    with s.stack:
+        turn = s.start(
+            {"mode": "rehearsal", "compose": True, "operation": "plan_update"}
+        )
+        for phase in ("connect", "evidence", "baseline"):
+            assert turn["phase"] == phase
+            turn = advance(turn)
+        row = turn["model"]["plans"][0]
+        turn = advance(
+            turn,
+            decision={
+                "reviewed": True,
+                "record_id": row["record_id"],
+                "status": "On Hold",
+                "target_date": "2026-12-28",
+                "description": "Verify transfers after rollout.",
+            },
+        )
+        turn = advance(turn)
+        assert turn["phase"] == "record_staged"
+        s.mode = "plan"
+        s.operation = ""
+        s.flow = records.RecordFlow(s, "plan_update")
+        s.flow.load(s.mid, s.tip())
+        turn = s.flow.resume()
+        turn = advance(advance(turn))
+        assert turn["phase"] == "record_preview"
+        send = s.tab.dispatch
+
+        def lost(expected):
+            send(expected)
+            raise TimeoutError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(s.tab, "dispatch", lost)
+            with pytest.raises(TimeoutError):
+                advance(turn)
+        assert s.entries()[-1]["to"] == "sent_unconfirmed"
+        s.mode = "reconcile"
+        s.flow = records.RecordFlow(s, "plan_update")
+        with pytest.raises(Stop, match="45"):
+            s.flow.load(s.mid, s.tip())
+        monkeypatch.setattr(records, "time", Mock(time=lambda: time.time() + 60))
+        s.flow.load(s.mid, s.tip())
+        turn = s.flow.resume()
+        assert turn["phase"] == "record_lookup"
+        assert advance(advance(turn))["phase"] == "complete"
+        assert [r["to"] for r in s.entries()] == [
+            "staged",
+            "pasted",
+            "sent_unconfirmed",
+            "unclear",
+            "linked",
+            "checked",
+        ]
+
+
+def test_wrong_target_partial_and_mismatched_lookup_stop():
+    data = {
+        "kind": "barrier",
+        "account": "Example",
+        "account_id": "fiction",
+        "target": {"title": "Queue"},
+        "before": None,
+        "after": {"status": "Open"},
+    }
+    rid = "aGteSIM00000000011"
+    row = {"record_id": rid, "status": "Open"}
+    proof = {**records.identity(data), "complete": True, "record": row}
+    assert records.verify_read(data, json.dumps(proof), True) == rid
+    for bad in (
+        {"complete": False},
+        {"target": {}},
+        {"account_id": "other"},
+        {"record": None},
+        {"record": {**row, "status": "Resolved"}},
+        {"record": {**row, "extra": True}},
+    ):
+        with pytest.raises(Stop):
+            records.verify_read(data, json.dumps({**proof, **bad}), True)
+    with pytest.raises(Stop):
+        records.verify_read(data, json.dumps(proof), True, known="aGteSIM00000000012")
+    with pytest.raises(Stop):
+        records.verify_read(data, json.dumps(proof), True, prior=True)
+    with pytest.raises(Stop):
+        records.verify_read(data, json.dumps(proof), False)
+    with pytest.raises(Stop):
+        records.parse_object('{"status":"Open","status":"Resolved"}')
+
+
+def test_pulse_requires_exact_period_operator_and_prior_approval():
+    from types import SimpleNamespace
+
+    product = "Webex Contact Center"
+    form = {
+        "product": product,
+        "category": "Adoption",
+        "color": "Yellow",
+        "period": "Q2 FY27",
+        "comment": "Rollout pending.",
+        "submitted_by": "Pat Example",
+        "permanent": True,
+        "reviewed": True,
+    }
+    base = {
+        "owned_products": [product],
+        "pulses": [{**form, "color": "Gray"}],
+        "barriers": [],
+    }
+    entries = [{"id": "P1", "kind": "plan", "account": "Example", "to": "checked"}]
+    s = SimpleNamespace(
+        entries=lambda: entries,
+        account="Example",
+        aid="fiction",
+        review=SimpleNamespace(base=base, source="digest"),
+        ws="start",
+        we="end",
+    )
+    with pytest.raises(records.ReviewError):
+        records.build(s, "pulse", form)
+    form.update(supersede=True)
+    for bad in (
+        {"permanent": False},
+        {"color": "Gray"},
+        {"comment": "x" * 256},
+        {"color": "Green"},
+    ):
+        with pytest.raises(records.ReviewError):
+            records.build(s, "pulse", {**form, **bad})
+    data = records.build(s, "pulse", form)
+    row = {
+        **data["after"],
+        "submitted_by": form["submitted_by"],
+        "submission_date": records.today(),
+    }
+    proof = {**records.identity(data), "complete": True, "record": row}
+    assert records.verify_read(data, json.dumps(proof), True) == ""
+    for bad in (
+        {"target": {"product": product, "period": "Q1 FY27"}},
+        {"record": {**row, "submitted_by": "Other"}},
+    ):
+        with pytest.raises(Stop):
+            records.verify_read(data, json.dumps({**proof, **bad}), True)
+    entries[0]["to"] = "linked"
+    with pytest.raises(Stop):
+        records.build(s, "pulse", form)
+
+
+def test_card_lookup_matches_actual_target_and_requires_completeness():
+    card = """**Action Plan Details**
+- **Account:** Fictional
+- **Account ID:** Test
+- **Plan ID:** aGteSIM00000000001
+- **Plan Name:** Test plan
+- **Product:** Test product
+- **Description:** Monitor
+- **Target Date:** 2026-12-31
+- **Status:** On Hold
+- **Complete:** true"""
+    data = {
+        "kind": "plan_update",
+        "account": "Fictional",
+        "account_id": "Test",
+        "target": {"record_id": "aGteSIM00000000001"},
+        "after": {
+            "title": "Test plan",
+            "product": "Test product",
+            "description": "Monitor",
+            "target_date": "2026-12-31",
+            "status": "On Hold",
+        },
+    }
+    assert records.verify_read(data, card, True) == data["target"]["record_id"]
+    for bad in (
+        card.replace("true", "false"),
+        card.replace("00001", "00002"),
+        card + "\nStatus: On Hold",
+        card.replace("Monitor", "Monitoring"),
+    ):
+        with pytest.raises(Stop):
+            records.verify_read(data, bad, True)
+
+
+def test_barrier_gates_and_unchanged_plan():
+    from types import SimpleNamespace
+
+    product = "Webex Contact Center"
+    rid = "aGteSIM00000000011"
+    row = {
+        "record_id": rid,
+        "product": product,
+        "title": "Transfer",
+        "description": "Impact",
+        "status": "Open",
+        "sr_numbers": ["700123456"],
+        "defect_ids": [],
+        "reason": "Adoption Guidance Needed",
+    }
+    base = {
+        "barriers": [row],
+        "owned_products": [product],
+        "plans": [{**row, "status": "On Track", "target_date": "2026-12-21"}],
+    }
+    case = {"sr_number": "700123456", "defect_ids": [], "closed_date": ""}
+    candidate = {
+        "id": "C1",
+        "title": "Transfer blocked",
+        "linked_sr_numbers": [case["sr_number"]],
+        "already_covered": False,
+    }
+    s = SimpleNamespace(
+        review=SimpleNamespace(
+            base=base,
+            check={"cases": [case], "candidates": [candidate]},
+            source="digest",
+        ),
+        ws="start",
+        we="end",
+        account="Example",
+        aid="fiction",
+        demo=True,
+    )
+    form = {
+        "record_id": rid,
+        "product": product,
+        "description": "Impact",
+        "reviewed": True,
+        "candidate": "C1",
+        "blocked": True,
+        "reason": row["reason"],
+        "status": "On Track",
+        "target_date": "2026-12-21",
+    }
+    with pytest.raises(records.ReviewError, match="existing barrier"):
+        records.build(s, "barrier", form)
+    with pytest.raises(records.ReviewError, match="48 clean"):
+        records.build(s, "resolve", form)
+    with pytest.raises(records.ReviewError, match="changed open plan"):
+        records.build(s, "plan_update", form)
+    with pytest.raises(records.ReviewError, match="unique record"):
+        records.build(s, "plan_update", {**form, "record_id": "not-in-baseline"})
+
+
+def test_no_work_mode_escalation_or_cursor_record_dispatch(monkeypatch):
+    from scripts.guided_browser import Host
+
+    monkeypatch.setenv("CONSOLEIQ_BROWSER_MODE", "read")
+    cockpit = Host("standalone_cockpit")
+    monkeypatch.setenv("CONSOLEIQ_BROWSER_MODE", "sandbox")
+    assert not cockpit.handle(
+        {"action": "start", "operation": "pulse", "mode": "plan"}
+    )["ok"]
+    assert not Host("cursor_agent_hub").handle(
+        {
+            "action": "start",
+            "mode": "rehearsal",
+            "operation": "resolve",
+            "compose": True,
+        }
+    )["ok"]

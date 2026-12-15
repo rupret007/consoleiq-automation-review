@@ -4,7 +4,7 @@ import json
 import re
 
 from scripts import real_run_kit as kit
-from scripts.browser_workflow import require
+from scripts.browser_workflow import Stop, require
 
 LABELS = {
     "name": "Action Plan Name",
@@ -52,52 +52,197 @@ def expected_plan(msg):
     return {"account": msg["account"], **plan, "items": items}
 
 
+BAD_PREVIEW = "UNKNOWN_PREVIEW_SHAPE: Do not confirm. Inspect the conversation and reconcile before any further action."
+BAD_LOOKUP = "INCOMPLETE_LOOKUP: Verify the account, parent and all children in CSConsole. Do not resend."
+ID = r"aGte[A-Za-z0-9]{14}"
+PARENT_KEYS = {label.casefold(): key for key, label in LABELS.items()}
+PARENT_KEYS.update(
+    {
+        "account": "account",
+        "plan name": "name",
+        "sub type": "action_sub_type",
+        "template": "template",
+        "linked product": "product",
+        "account id": "account_id",
+        "plan id": "id",
+        "record id": "id",
+        "url": "url",
+        "complete": "complete",
+    }
+)
+
+
+def _heading(text):
+    for mark in ("**", "*"):
+        if text.startswith(mark) and text.endswith(mark):
+            return text[len(mark) : -len(mark)]
+    return text
+
+
+def _parent(lines, error):
+    result = {}
+    for line in lines:
+        label, sep, value = line.removeprefix("- ").partition(":")
+        if label.startswith("**") and value.startswith("**"):
+            label, value = label[2:], value[2:]
+        key = PARENT_KEYS.get(_heading(label).casefold())
+        require(sep and key and key not in result, error)
+        result[key] = value.strip()
+    return result
+
+
+def _cells(line, markdown, error):
+    if not markdown:
+        return line.split("\t")
+    require(line.startswith("|") and line.endswith("|") and "\t" not in line, error)
+    # Refuse ambiguous runs of backslashes instead of shifting column boundaries.
+    require("\\\\" not in line and not line.endswith("\\|"), error)
+    return [
+        part.strip().replace(r"\|", "|") for part in re.split(r"(?<!\\)\|", line[1:-1])
+    ]
+
+
+def _items(lines, count, *, preview):
+    error = BAD_PREVIEW if preview else BAD_LOOKUP
+    require(lines, error)
+    markdown = lines[0].startswith("|")
+    header = _cells(lines[0], markdown, error)
+    aliases = {
+        "#": "#",
+        "action item name": "action",
+        "child title": "action",
+        "action item": "action",
+        "owner": "owner",
+        "due date": "due_date",
+        "notes": "notes",
+        "item id": "id",
+        "action item id": "id",
+    }
+    columns = [aliases.get(_heading(cell).casefold()) for cell in header]
+    keys = set(FIELDS) | ({"#"} if preview else {"id"})
+    require(
+        len(set(columns)) == len(columns)
+        and set(columns) - {"#"} == keys - {"#"}
+        and keys <= set(columns),
+        error,
+    )
+    if markdown:
+        require(len(lines) >= 2, error)
+        rule = _cells(lines[1], True, error)
+        require(
+            len(rule) == len(columns)
+            and all(re.fullmatch(r":?-{3,}:?", c) for c in rule),
+            error,
+        )
+    body = lines[2 if markdown else 1 :]
+    require(len(body) == count, error)
+    rows = []
+    for i, line in enumerate(body, 1):
+        cells = _cells(line, markdown, error)
+        require(len(cells) == len(columns), error)
+        row = dict(zip(columns, cells, strict=True))
+        require(row.pop("#", str(i)) == str(i), error)
+        rows.append(row)
+    return rows
+
+
+def _lines(text):
+    # A trailing tab represents a blank Notes cell.
+    return [s.strip(" ") for s in text.splitlines() if s.strip()]
+
+
 def grouped_card(text, plan):
-    """Accept only a known, complete card. Hidden dates remain unverified."""
-    lines = [s.strip() for s in text.splitlines() if s.strip()]
+    lines = _lines(text)
     n = len(plan["items"])
     require(
         n
-        and lines
-        and lines[0] == "Action Plan Preview"
-        and lines[-1]
+        and len(lines) >= 4
+        and _heading(lines[0]) == "Action Plan Preview"
+        and _heading(lines[-1])
         == f"Please confirm creation of this Action Plan and its {n} Action Items for {plan['account']}.",
-        "Unrecognized confirmation. Review directly in Circuit.",
+        BAD_PREVIEW,
     )
-    labels = {v: k for k, v in LABELS.items()}
-    labels.update(
-        {
-            "Plan Name": "name",
-            "Account": "account",
-            "Sub Type": "action_sub_type",
-            "Template": "template",
-        }
+    split = next(
+        (
+            i
+            for i, s in enumerate(lines)
+            if _heading(s) == f"Proposed Action Items ({n}):"
+        ),
+        None,
     )
-    seen = set()
-    for i, line in enumerate(lines[1:], 1):
-        if line == f"Proposed Action Items ({n}):":
-            break
-        label, _, value = line.partition(": ")
-        key = labels.get(label)
-        require(
-            key and key not in seen and value == plan[key],
-            "Plan preview differs. Do not confirm.",
-        )
-        seen.add(key)
+    require(split is not None, BAD_PREVIEW)
+    parent = _parent(lines[1:split], BAD_PREVIEW)
     require(
-        {"name", "account", "product", "status", "action_type"} <= seen
-        and lines[i + 1 : i + 2] == ["#\tAction Item Name\tOwner\tDue Date\tNotes"]
-        and len(lines) == i + n + 3,
-        "Incomplete preview or wrong child count.",
+        {"account", "name", "product", "status", "action_type"} <= parent.keys()
+        and all(k in plan and plan[k] == v for k, v in parent.items()),
+        BAD_PREVIEW,
     )
-    rows = []
-    for index, line in enumerate(lines[i + 2 : -1], 1):
-        fields = line.split("\t")
+    rows = _items(lines[split + 1 : -1], n, preview=True)
+    for row, expected in zip(rows, plan["items"], strict=True):
         require(
-            len(fields) in (4, 5) and fields[0] == str(index), "Unexpected item row."
+            all(
+                row[k] == expected[k] or (k == "due_date" and row[k] == "-")
+                for k in FIELDS
+            ),
+            BAD_PREVIEW,
         )
-        rows.append(dict(zip(FIELDS, (fields + [""])[1:5], strict=True)))
     return {"account": plan["account"], "plan_name": plan["name"], "items": rows}
+
+
+def _record_link(line):
+    match = re.fullmatch(
+        r"\[View Action Plan in CSConsole\]\((https://[^()\s]+)\)", line
+    )
+    return match[1] if match else ""
+
+
+def _card_lookup(text, links):
+    lines = _lines(text)
+    require(len(lines) >= 4 and _heading(lines[0]) == "Action Plan Details", BAD_LOOKUP)
+    url = _record_link(lines[-1])
+    if url or (links and lines[-1] == "View Action Plan in CSConsole"):
+        lines.pop()
+    for i, line in enumerate(lines):
+        marker = re.fullmatch(
+            r"Attached Action Items \(([0-9]{1,3})(?: items? found)?\):", _heading(line)
+        )
+        if marker:
+            break
+    else:
+        raise Stop(BAD_LOOKUP)
+    data = _parent(lines[1:i], BAD_LOOKUP)
+    require(data.get("complete", "").casefold() == "true", BAD_LOOKUP)
+    data["complete"] = True
+    urls = set(links) | {s for s in (url, data.get("url")) if s}
+    require(len(urls) == 1, BAD_LOOKUP)
+    data["url"] = urls.pop()
+    data.setdefault("id", data["url"].rsplit("/", 1)[-1])
+    data["items"] = _items(lines[i + 1 :], int(marker[1]), preview=False)
+    return data
+
+
+def receipt_id(text, links, simulated=False):
+    error = "UNCERTAIN_RECEIPT: Inspect the record and reconcile without replay."
+    lines = _lines(text)
+    require(
+        lines
+        and _heading(lines[0])
+        in ("Action Plan created successfully!", "Action Plan created successfully."),
+        error,
+    )
+    ids = set(re.findall(r"\b" + ID + r"\b", text))
+    urls = set(links)
+    for line in lines[1:]:
+        if url := _record_link(line):
+            urls.add(url)
+    for url in urls:
+        ids.add(url.rsplit("/", 1)[-1])
+    require(len(ids) == 1, error)
+    rid = ids.pop()
+    require(re.fullmatch(ID, rid) and ("SIM" in rid) == simulated, error)
+    if not simulated:
+        require(urls == {"https://internal.example.invalid/records/" + rid}, error)
+    return rid
 
 
 def lookup_request(prompt):
@@ -106,6 +251,10 @@ def lookup_request(prompt):
         + " Return one JSON object only. Include complete (true only for one unique, fully retrieved match), id, url, account_id, account, "
         + ", ".join(LABELS)
         + ", and items (array of id, action, owner, due_date, notes). Use exact stored values and empty strings for blank notes. Never infer missing fields."
+        " If JSON is unavailable, use Action Plan Details with labeled fields including Account ID, Plan ID, Complete: true only for a unique full result, "
+        "a record link and Attached Action Items (N): with the exact stored total and columns Item ID, Action Item Name, Owner, Due Date, Notes. "
+        "Use labels Account, Plan Name, Product, Status, Template, Target Date, Description, Action Type, Sub Type, Priority and Reason. "
+        "If anything is missing or paginated, report incomplete. Never create, update or confirm anything."
     )
 
 
@@ -114,20 +263,26 @@ def unique_keys(pairs):
     return dict(pairs)
 
 
-def lookup_diff(text, plan, account_id, known="", simulated=False):
+def lookup_diff(text, plan, account_id, known="", simulated=False, *, links=()):
     from csconsole_myagent.simulator.csa_mock_server import RECORD_SHAPES, RECORD_URL
 
-    text = text.strip()
-    if text.startswith("```json\n") and text.endswith("\n```"):
-        text = text[8:-4]
-    data = json.loads(text, object_pairs_hook=unique_keys)
+    if text.lstrip().startswith(("{", "```")):
+        text = text.strip()
+        if text.startswith("```json\n") and text.endswith("\n```"):
+            text = text[8:-4]
+        try:
+            data = json.loads(text, object_pairs_hook=unique_keys)
+        except ValueError as exc:
+            raise Stop(BAD_LOOKUP) from exc
+    else:
+        data = _card_lookup(text, links)
     require(
         isinstance(data, dict)
         and set(data) == set(plan) | {"id", "url", "account_id", "complete"}
         and data["complete"] is True
         and data["account_id"] == account_id
         and all(data[k] == v for k, v in plan.items() if k != "items"),
-        "Incomplete or conflicting plan. Never resend.",
+        BAD_LOOKUP,
     )
     rid = data["id"]
     url = (
@@ -136,9 +291,11 @@ def lookup_diff(text, plan, account_id, known="", simulated=False):
         else f"https://internal.example.invalid/records/{rid}"
     )
     require(
-        re.fullmatch(r"aGte[A-Za-z0-9]{14}", rid)
+        isinstance(rid, str)
+        and re.fullmatch(ID, rid)
         and (not known or rid == known)
         and data["url"] == url
+        and (not links or set(links) == {url})
         and ("SIM" in rid) == simulated,
         "Conflicting record ID or link.",
     )
@@ -149,6 +306,7 @@ def lookup_diff(text, plan, account_id, known="", simulated=False):
         require(
             isinstance(row, dict)
             and set(row) == {"id", *FIELDS}
+            and all(isinstance(v, str) for v in row.values())
             and row["id"] not in ids
             and re.fullmatch(r"[a-zA-Z0-9]{18}", row["id"]),
             "Missing or duplicate item ID.",

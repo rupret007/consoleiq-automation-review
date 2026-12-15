@@ -17,18 +17,8 @@ specs = json.loads((root / ".cursor/mcp.json").read_text())["mcpServers"]
 
 @contextmanager
 def server(name, options, home, *, dedicated=False, quiet=False):
-    cfg = specs[name]
-    args = (
-        [cfg["command"]]
-        + [arg.replace("${workspaceFolder}", str(root)) for arg in cfg["args"]]
-        + options
-    )
     if name == "playwright-browser":
-        if cfg != {
-            "command": "python3",
-            "args": ["${workspaceFolder}/scripts/browser_profile.py"],
-        }:
-            raise RuntimeError("Unexpected browser configuration.")
+        # Internal fixed transport, never registered as a general Cursor server.
         if dedicated and options:
             raise RuntimeError("Dedicated browser options are fixed")
         args = [*launch_command(Path(home), rehearsal=not dedicated), *options]
@@ -36,6 +26,13 @@ def server(name, options, home, *, dedicated=False, quiet=False):
             raise RuntimeError(
                 "Install the locked browser dependencies before work preflight."
             )
+    else:
+        cfg = specs[name]
+        args = [
+            cfg["command"],
+            *[arg.replace("${workspaceFolder}", str(root)) for arg in cfg["args"]],
+            *options,
+        ]
     with subprocess.Popen(
         args,
         stdin=subprocess.PIPE,

@@ -3,12 +3,30 @@
 import json
 import re
 import time
+from urllib.parse import urlsplit
 
 from scripts.browser_workflow import EDITOR, FRESH, RESPONSE, SEND, TITLE, Stop, require
+
+
+class SignInRequired(Stop):
+    """Do not include redirect parameters or page content in diagnostics."""
+
+
+def sign_in_url(url):
+    target = urlsplit(url)
+    host = (target.hostname or "").split(".")
+    path = target.path.lower().strip("/").split("/")
+    return target.scheme == "https" and (
+        host[0] in {"login", "sso", "idp", "duo"}
+        or "okta" in host
+        or bool({"login", "signin", "sso", "saml", "saml2"} & set(path))
+    )
+
 
 # Compare and click in one JS task. Do not send values or responses back on errors.
 _PROBE = r"""(args) => {
  const [url,title,editor,reply,send,fresh,expected,action] = args;
+ if(location.href!==url && location.protocol==="https:" && /(^|[./])(login|signin|sso|saml2?|idp|duo|okta)([./]|$)/i.test(location.hostname+location.pathname)) return "AUTHENTICATION_REQUIRED";
  const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
  const matches = sel => [...document.querySelectorAll(sel)].filter(visible);
  const editors=matches(editor), box=editors[0];
@@ -51,14 +69,26 @@ class ControlledTab:
             if not hits:
                 self.call("browser_tabs", action="new", url=url)
 
-    def select(self, room):
-        self.room = room
-        hits = [int(i) for i, u in self.tabs() if u == self.urls[room]]
+    def check_destinations(self):
+        tabs = self.tabs()
+        for target in self.urls.values():
+            self.unique_tab(target, tabs)
+
+    @staticmethod
+    def unique_tab(target, tabs):
+        hits = [int(i) for i, u in tabs if u == target]
+        if not hits and any(sign_in_url(u) for _, u in tabs):
+            raise SignInRequired("AUTHENTICATION_REQUIRED")
         require(
             len(hits) == 1,
-            "Missing or duplicate tab. Complete sign-in and check the selected assistant.",
+            "Missing or duplicate assistant tab. Recheck the dedicated browser.",
         )
-        self.call("browser_tabs", action="select", index=hits[0])
+        return hits[0]
+
+    def select(self, room):
+        self.room = room
+        index = self.unique_tab(self.urls[room], self.tabs())
+        self.call("browser_tabs", action="select", index=index)
 
     def probe(self, expected=None, action=""):
         args = [
@@ -79,6 +109,8 @@ class ControlledTab:
         parsed = json.JSONDecoder().raw_decode(
             result.split("### Result", 1)[-1].strip()
         )[0]
+        if parsed == "AUTHENTICATION_REQUIRED":
+            raise SignInRequired(parsed)
         require(
             parsed is not None and parsed is not False,
             "Assistant, composer or page changed. No retry.",
