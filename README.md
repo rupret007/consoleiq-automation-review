@@ -1,10 +1,10 @@
-# ConsoleIQ | Standalone record review
+# ConsoleIQ | Assisted verification review
 
 [Read the MyAgent assignment](REVIEW.md) · [Plain text](https://raw.githubusercontent.com/rupret007/consoleiq-automation-review/main/REVIEW.md) · [File hashes](manifest.json.txt)
 
-This public snapshot covers private implementation revision 21ff9b676f7d316c9db009c2cea764886a9c848e. Public commits belong only to this review repository. Private history stays separate. Use this material for a documentation review only. Do not execute the excerpts, import these files as the product, or post private responses here.
+This public snapshot covers private implementation revision 0153beff796b56fbb37a5dce437682a30f51c7ab. Public commits belong only to this review repository. Private history stays separate. Use this material for a documentation review only. Do not execute the excerpts, import these files as the product, or post private responses here.
 
-Start with the guided session and record flow. The card comparator checks proposed and prior values. The fixture implements a fictional assistant, so its behavior cannot establish service support. The tests exercise the standalone cockpit without a work login. Unknown real response shapes still need authorized confirmation.
+Start with record_assist, cockpit_records and the guided session. Follow the operator review through a fresh lookup, including recovery after an interrupted confirmation. The card comparator checks proposed and prior values. The fixture implements a fictional assistant, so its behavior cannot establish service support. The tests exercise the standalone cockpit without a work login. Unknown real response shapes still need authorized confirmation.
 
 ## Selected source
 
@@ -13,6 +13,7 @@ Start with the guided session and record flow. The card comparator checks propos
 - [TEAM_PLAYBOOK.md](source/TEAM_PLAYBOOK.md.txt) (excerpt with blank lines preserving line references)
 - [csconsole_myagent/local_app.py](source/csconsole_myagent/local_app.py.txt) (excerpt with blank lines preserving line references)
 - [docs/RECORD_CARD_GOAL.md](source/docs/RECORD_CARD_GOAL.md.txt)
+- [docs/RESILIENT_BROWSER_GOAL.md](source/docs/RESILIENT_BROWSER_GOAL.md.txt)
 - [scripts/automation_mcp.py](source/scripts/automation_mcp.py.txt)
 - [scripts/browser_profile.py](source/scripts/browser_profile.py.txt)
 - [scripts/browser_transport.py](source/scripts/browser_transport.py.txt)
@@ -22,6 +23,7 @@ Start with the guided session and record flow. The card comparator checks propos
 - [scripts/controlled_tab.py](source/scripts/controlled_tab.py.txt)
 - [scripts/guided_browser.py](source/scripts/guided_browser.py.txt)
 - [scripts/plan_review.py](source/scripts/plan_review.py.txt)
+- [scripts/record_assist.py](source/scripts/record_assist.py.txt)
 - [scripts/record_cards.py](source/scripts/record_cards.py.txt)
 - [scripts/record_fixture.py](source/scripts/record_fixture.py.txt)
 - [scripts/run_controller.py](source/scripts/run_controller.py.txt)
@@ -29,4 +31,5 @@ Start with the guided session and record flow. The card comparator checks propos
 - [tests/test_cockpit_plan.py](source/tests/test_cockpit_plan.py.txt)
 - [tests/test_cockpit_records.py](source/tests/test_cockpit_records.py.txt)
 - [tests/test_guided_browser.py](source/tests/test_guided_browser.py.txt)
+- [tests/test_record_assist.py](source/tests/test_record_assist.py.txt)
 - [tests/test_record_cards.py](source/tests/test_record_cards.py.txt)

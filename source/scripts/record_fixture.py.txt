@@ -9,6 +9,8 @@ from csconsole_myagent.simulator.csa_mock_server import _PULSE, _fields
 
 class RecordAssistant:
     cards = False
+    drill = False
+    incomplete = False
 
     def __init__(self, base):
         self.rows = {}
@@ -24,6 +26,16 @@ class RecordAssistant:
                 keys = ["title", "product", "status", "description"]
                 if kind == "plan_update":
                     keys.append("target_date")
+                    child = f"aICeSIM{len(self.rows) + 1:011d}"
+                    item = {
+                        "action": "Review transfer stability",
+                        "status": "In Progress",
+                        "due_date": "2026-12-20",
+                        "owner": "Pat Example",
+                        "notes": "Monitor peak traffic.",
+                    }
+                    row.update(items_complete=True, items=[{**item, "id": child}])
+                    self.rows[child] = {**item, "product": row["product"]}
                 self.rows[rid] = {k: row[k] for k in keys}
         base["pulses"] = []
         if self.cards:
@@ -34,7 +46,14 @@ class RecordAssistant:
                 "comment": "Pending assessment.",
             }
             target = {"product": prior["product"], "period": "Q2 FY27"}
-            base["pulses"].append({**prior, **target})
+            base["pulses"].append(
+                {
+                    **prior,
+                    **target,
+                    "submitted_by": "Pat Example",
+                    "submission_date": "2026-12-07",
+                }
+            )
             self.rows[json.dumps(target, sort_keys=True)] = {
                 **prior,
                 "submitted_by": "Pat Example",
@@ -47,6 +66,12 @@ class RecordAssistant:
             target = query["target"]
             key = target.get("record_id") or json.dumps(target, sort_keys=True)
             old = self.rows.get(key)
+            if self.incomplete and old:
+                self.incomplete = False
+                old = old.copy()
+                old.pop(
+                    "notes" if query["kind"] == "item_update" else "description", None
+                )
             self.sessions[sid] = (query, key, old, None)
             return json.dumps({**query, "complete": True, "record": old})
         if sid not in self.sessions:
@@ -68,6 +93,9 @@ class RecordAssistant:
             else:
                 receipt["record_id"] = key
             self.rows[key] = saved
+            if self.drill:
+                self.drill = False
+                self.incomplete = True
             del self.sessions[sid]
             if self.cards:
                 return self.render(q, old, new, receipt)
@@ -81,6 +109,19 @@ class RecordAssistant:
                 "status": fields["Status"],
                 "description": fields["Description"],
                 "target_date": fields["Target Date"],
+            }
+            if "Closed Reason" in fields:
+                new["closed_reason"] = fields["Closed Reason"]
+            if "Status Detail" in fields:
+                new["status_detail"] = fields["Status Detail"]
+        elif kind == "item_update" and text.startswith(
+            f"Please update Action Item [ID: {key}] on Action Plan [ID: {q['target']['parent_id']}]:"
+        ):
+            new = {
+                **old,
+                "status": fields["Status"],
+                "due_date": fields["Due Date"],
+                "notes": fields["Notes"],
             }
         elif kind == "resolve" and text.startswith(
             f"Please update Adoption Barrier [ID: {key}]: Status: Resolved, Resolution Reason: Product Defect Resolved, Description: "
@@ -124,6 +165,7 @@ class RecordAssistant:
         kind = query["kind"]
         heading = {
             "pulse": "Customer Pulse Submission",
+            "item_update": "Action Item Update",
             "plan_update": "Action Plan Update",
             "barrier": "Adoption Barrier Creation",
             "resolve": "Adoption Barrier Resolution",
@@ -131,6 +173,9 @@ class RecordAssistant:
         rows = {"Account": query["account"], "Account ID": query["account_id"]}
         if kind == "pulse":
             rows["Period"] = query["target"]["period"]
+        elif kind == "item_update":
+            rows["Plan ID"] = query["target"]["parent_id"]
+            rows["Item ID"] = query["target"]["record_id"]
         elif kind != "barrier":
             rows["Plan ID" if kind == "plan_update" else "Barrier ID"] = query[
                 "target"
@@ -149,4 +194,9 @@ class RecordAssistant:
             rows[key.replace("_", " ").title()] = value
         rows["Saved" if receipt else "Confirmation Required"] = "Yes"
         heading += " Receipt" if receipt else " Preview"
+        if kind == "resolve" and not receipt:
+            return "\n".join(
+                ["Here is the preview:", heading, "| Field | Value |", "| --- | --- |"]
+                + [f"| {key} | {value} |" for key, value in rows.items()]
+            )
         return "\n".join([heading] + [f"{key}: {value}" for key, value in rows.items()])

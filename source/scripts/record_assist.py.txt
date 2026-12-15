@@ -1,0 +1,257 @@
+"""Presentation-only adaptations and local comparison for attended record reviews."""
+
+import re
+import unicodedata
+
+from scripts.browser_workflow import require
+from scripts.record_cards import ERROR
+
+INTRO = {"Here are the details:", "Here is the preview:", "Here is the receipt:"}
+
+
+def normalize(text, links, data, demo):
+    """No arbitrary prose removal, URL navigation, or inference of missing fields."""
+    require(
+        all(c in "\r\n\t" or unicodedata.category(c) not in ("Cc", "Cf") for c in text),
+        ERROR,
+    )
+    lines = [x.strip() for x in text.splitlines() if x.strip()]
+    require(lines, ERROR)
+    if lines[0].startswith(("{", "\x60")):
+        require(not links, ERROR)
+        return text
+    if lines[0] in INTRO:
+        intro = lines.pop(0)
+        require(lines, ERROR)
+        header = lines[0].strip("*")
+        require(
+            intro
+            == (
+                "Here is the preview:"
+                if header.endswith(" Preview")
+                else "Here is the receipt:"
+                if header.endswith(" Receipt")
+                else "Here are the details:"
+            ),
+            ERROR,
+        )
+    rid = data["target"].get("record_id")
+    if links or lines[-1].startswith("[View "):
+        require(
+            isinstance(rid, str)
+            and re.fullmatch(r"aGte[A-Za-z0-9]{14}", rid)
+            and ("SIM" in rid) == demo
+            and data["kind"] in {"plan_update", "resolve"},
+            ERROR,
+        )
+        label = (
+            "View Action Plan in CSConsole"
+            if data["kind"] == "plan_update"
+            else "View Adoption Barrier in CSConsole"
+        )
+        if demo:
+            from csconsole_myagent.simulator.csa_mock_server import (
+                RECORD_SHAPES,
+                RECORD_URL,
+            )
+
+            obj = RECORD_SHAPES["plan" if data["kind"] == "plan_update" else "barrier"][
+                1
+            ]
+            url = RECORD_URL.format(obj=obj, rid=rid)
+        else:
+            url = f"https://internal.example.invalid/records/{rid}"
+        require(not links or list(links) == [url], ERROR)
+        footer = lines.pop()
+        require(footer == f"[{label}]({url})" or (links and footer == label), ERROR)
+    require(len(lines) > 1, ERROR)
+    if lines[1] in ("| Field | Value |", "|Field|Value|", "Field\tValue"):
+        tab = lines[1] == "Field\tValue"
+        require(len(lines) > 2, ERROR)
+        if not tab:
+            require(
+                len(lines) > 3
+                and re.fullmatch(r"\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|", lines[2]),
+                ERROR,
+            )
+        converted = [lines[0]]
+        for line in lines[2 if tab else 3 :]:
+            if not tab:
+                require(line.startswith("|") and line.endswith("|"), ERROR)
+            cells = line.split("\t") if tab else line[1:-1].split("|")
+            require(len(cells) == 2 and ":" not in cells[0], ERROR)
+            converted.append(cells[0].strip() + ": " + cells[1].strip())
+        lines = converted
+    return "\n".join(lines)
+
+
+def compare(expected, actual):
+    """Compare only explicitly expected display fields. Never reflect arbitrary keys."""
+    rows = []
+    for name, value in expected.items():
+        seen = actual.get(name)
+        for candidate in (seen, value):
+            if isinstance(candidate, str):
+                require(candidate.isprintable() and len(candidate) <= 500, ERROR)
+        status = (
+            "missing"
+            if name not in actual
+            else "match"
+            if value == seen
+            else "conflict"
+        )
+        rows.append(
+            {
+                "field": name,
+                "expected": value,
+                "observed": seen if isinstance(seen, (str, bool)) else None,
+                "status": status,
+            }
+        )
+    if set(actual) - set(expected):
+        rows.append({"field": "unexpected fields", "status": "conflict"})
+    return rows
+
+
+def diagnose(data, phase, text, known):
+    # A diagnostic has no authority over the separate acceptance parser.
+    from scripts.cockpit_records import card_lookup, identity, parse_object
+    from scripts.record_cards import HEADINGS, expected_fields, read_fields
+
+    structured = text.lstrip().startswith(("{", "\x60"))
+    expected_id = data["target"].get("record_id") or known
+    kind = data["kind"]
+    if phase in {"record_request", "record_preview"} and not structured:
+        saved = phase == "record_preview"
+        lines = [x.strip() for x in text.splitlines() if x.strip()]
+        require(
+            lines[0].strip("*")
+            == HEADINGS[kind] + (" Receipt" if saved else " Preview"),
+            ERROR,
+        )
+        fields = read_fields(lines[1:])
+        require(
+            fields.get("account") == data["account"]
+            and fields.get("account_id") == data["account_id"],
+            ERROR,
+        )
+        if kind == "pulse":
+            require(
+                fields.get("product") == data["target"]["product"]
+                and fields.get("period") == data["target"]["period"],
+                ERROR,
+            )
+        if kind in ("plan_update", "resolve"):
+            require(
+                fields.get("plan_id" if kind == "plan_update" else "barrier_id")
+                == expected_id,
+                ERROR,
+            )
+        if kind == "item_update":
+            require(
+                fields.get("plan_id") == data["target"]["parent_id"]
+                and fields.get("item_id") == expected_id,
+                ERROR,
+            )
+            return compare(expected_fields(data, saved), fields)
+        for key in ("plan_id", "barrier_id"):
+            if key in fields and expected_id:
+                require(fields[key] == expected_id, ERROR)
+        return compare(expected_fields(data, saved), fields)
+    value = parse_object(text) if structured else card_lookup(text)
+    require(all(value.get(k) == v for k, v in identity(data).items()), ERROR)
+    if phase == "record_request":
+        rows = []
+        for part in ("before", "after"):
+            require(
+                isinstance(value.get(part), dict)
+                or (part in value and value[part] is None),
+                ERROR,
+            )
+            for row in compare(data[part] or {}, value[part] or {}):
+                rows.append({**row, "field": part + " " + row["field"]})
+        return rows
+    require(phase in ("record_lookup", "record_preflight"), ERROR)
+    row = value.get("record")
+    require(isinstance(row, dict), ERROR)
+    if kind == "barrier" and expected_id:
+        require(row.get("record_id") == expected_id, ERROR)
+    prior = phase == "record_preflight"
+    expected = dict(data["before" if prior else "after"] or {})
+    if kind == "pulse":
+        expected.update(
+            data.get("prior_author", {})
+            if prior
+            else {k: data[k] for k in ("submission_date", "submitted_by")}
+        )
+    if kind == "barrier" and not prior and expected_id:
+        expected["record_id"] = expected_id
+    observed = {**row}
+    if "complete" in value:
+        observed["complete"] = value["complete"]
+    return compare({**expected, "complete": True}, observed)
+
+
+def report(data, phase, text, known, links, demo):
+    from scripts.browser_workflow import Stop
+
+    try:
+        clean = normalize(text, links, data, demo)
+        rows = diagnose(data, phase, clean, known)
+    except (Stop, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        rows = []
+    states = [row["status"] for row in rows]
+    reason = (
+        "conflict"
+        if "conflict" in states
+        else "missing"
+        if "missing" in states
+        else "unverified"
+    )
+    return {
+        "rows": rows,
+        "diagnostic": {
+            "operation": data["kind"],
+            "phase": phase,
+            "result": reason,
+            "missing": states.count("missing"),
+            "conflicts": states.count("conflict"),
+        },
+    }
+
+
+def readiness(modes):
+    """Inspect local requirements without opening the profile, network or subprocesses."""
+    import json
+    import os
+    import shutil
+    import sys
+
+    from scripts import browser_transport
+    from scripts.browser_profile import PACKAGE
+
+    manifest = (
+        browser_transport.root / "node_modules" / "@playwright" / "mcp" / "package.json"
+    )
+    try:
+        pinned = (
+            json.loads(manifest.read_text())["version"] == PACKAGE.rsplit("@", 1)[-1]
+            and (manifest.parent / "cli.js").is_file()
+        )
+    except (OSError, KeyError, TypeError, ValueError):
+        pinned = False
+    return {
+        "mode": "sandbox"
+        if "plan" in modes
+        else "read"
+        if "evidence" in modes
+        else "rehearsal",
+        "checks": {
+            "Python 3.11+": sys.version_info >= (3, 11),
+            "POSIX profile lock": os.name == "posix",
+            "Node on PATH": shutil.which("node") is not None,
+            "Pinned local Playwright MCP": pinned,
+            "Guided server only": "consoleiq-browser" in browser_transport.specs
+            and "playwright-browser" not in browser_transport.specs,
+        },
+    }

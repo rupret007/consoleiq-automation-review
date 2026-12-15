@@ -8,14 +8,18 @@ from zoneinfo import ZoneInfo
 
 from csconsole_myagent import run_views
 from scripts import real_run_kit as kit
-from scripts import record_cards
+from scripts import record_assist, record_cards
 from scripts.browser_workflow import Stop, require
 from scripts.cockpit_plan import ReviewError, digest, field, source_digest
 from scripts.plan_review import unique_keys
 
-KINDS = ("barrier", "resolve", "plan_update", "pulse")
+KINDS = ("item_update", "barrier", "resolve", "plan_update", "pulse")
 STATUS = ("On Track", "On Hold", "New Request")
+CLOSE = ("Completed - Successful", "Closed - Cancelled")
+DETAILS = ("On Track", "At Risk", "Critical")
+ITEM_STATES = ("Not Started", "In Progress", "Completed")
 LABEL = {
+    "item_update": "Update Action Item",
     "barrier": "Create adoption barrier",
     "resolve": "Resolve adoption barrier",
     "plan_update": "Update Action Plan",
@@ -42,6 +46,16 @@ def parse_object(text):
     except ValueError as exc:
         raise Stop(UNCERTAIN) from exc
     require(isinstance(value, dict), UNCERTAIN)
+    pending = [value]
+    while pending:
+        part = pending.pop()
+        if isinstance(part, dict):
+            pending.extend(part.keys())
+            pending.extend(part.values())
+        elif isinstance(part, list):
+            pending.extend(part)
+        elif isinstance(part, str):
+            require(part.isprintable(), UNCERTAIN)
     return value
 
 
@@ -51,10 +65,17 @@ def selected(rows, key, value):
     return hits[0]
 
 
-def record_id(value, demo):
+def record_id(value, demo, kind="plan_update"):
     return (
         isinstance(value, str)
-        and bool(re.fullmatch(r"aGte[A-Za-z0-9]{14}", value))
+        and bool(
+            re.fullmatch(
+                r"aICe[A-Za-z0-9]{14}"
+                if kind == "item_update"
+                else r"aGte[A-Za-z0-9]{14}",
+                value,
+            )
+        )
         and ("SIM" in value) == demo
     )
 
@@ -92,11 +113,21 @@ def command(kind, account, aid, data):
             account=account, id_clause=f" (ID: {aid})", **after
         )
     rid = data["target"]["record_id"]
+    if kind == "item_update":
+        return (
+            f"Please update Action Item [ID: {rid}] on Action Plan [ID: {data['target']['parent_id']}]:\n"
+            f"- Status: {after['status']}\n- Due Date: {after['due_date']}\n- Notes: {after['notes']}"
+        )
     if kind == "resolve":
         return f"Please update Adoption Barrier [ID: {rid}]: Status: Resolved, Resolution Reason: Product Defect Resolved, Description: {after['description']}"
+    extra = ""
+    if "status_detail" in after:
+        extra += f"- Status Detail: {after['status_detail']}\n"
+    if "closed_reason" in after:
+        extra += f"- Closed Reason: {after['closed_reason']}\n"
     return (
         f"Please update Action Plan [ID: {rid}]:\n- Status: {after['status']}\n"
-        f"- Target Date: {after['target_date']}\n- Description: {after['description']}"
+        f"{extra}- Target Date: {after['target_date']}\n- Description: {after['description']}"
     )
 
 
@@ -169,6 +200,14 @@ def build(s, kind, form):
         before = None
         if prior:
             before = subset(prior[0], after)
+            data["prior_author"] = {
+                key: field(prior[0].get(key))
+                for key in ("submitted_by", "submission_date")
+            }
+            check(
+                kit.parse_date(data["prior_author"]["submission_date"]),
+                "Verify prior pulse author and submission date.",
+            )
             check(
                 all(before.values())
                 and before != after
@@ -265,6 +304,46 @@ def build(s, kind, form):
         target = subset(after, ("title", "product", "sr", "reason"))
         before = None
         data.update(gated=gated, candidate=c["id"])
+    elif kind == "item_update":
+        pid = field(form.get("parent_id"))
+        parent = selected(base["plans"], "record_id", pid)
+        rid = field(form.get("record_id"))
+        check(
+            record_id(pid, s.demo)
+            and record_id(rid, s.demo, kind)
+            and parent["product"] in base["owned_products"]
+            and parent["status"] in (*STATUS, "Open")
+            and parent.get("items_complete") is True,
+            "Check parent, product and full item list.",
+        )
+        item = selected(parent["items"], "id", rid)
+        check(
+            sum(
+                i.get("id") == rid
+                for plan in base["plans"]
+                for i in plan.get("items", [])
+            )
+            == 1,
+            "Ambiguous child ID.",
+        )
+        target = {"parent_id": pid, "record_id": rid}
+        before = {
+            k: field(item.get(k)) for k in ("action", "owner", "status", "due_date")
+        }
+        before.update(product=parent["product"], notes=item.get("notes", ""))
+        after = {
+            **before,
+            **{k: field(form.get(k)) for k in ("status", "due_date", "notes")},
+        }
+        check(
+            before["status"] in ITEM_STATES[:2]
+            and after["status"] in ITEM_STATES
+            and kit.parse_date(after["due_date"])
+            and len(after["notes"]) <= kit.MAX_NOTES_PLAN_ITEM
+            and before != after
+            and (after["status"] != "Completed" or form.get("close_ack") is True),
+            "Review item status, date, notes and completion evidence.",
+        )
     else:
         key = "plans" if kind == "plan_update" else "barriers"
         rid = form.get("record_id")
@@ -285,11 +364,39 @@ def build(s, kind, form):
                 status=field(form.get("status")),
                 target_date=field(form.get("target_date")),
             )
+            if before["status"] == "Open":
+                before["status_detail"] = field(row.get("status_detail"))
+                check(
+                    before["status_detail"] in DETAILS and after["status"] == "Open",
+                    "Keep the documented parent status and review its separate detail.",
+                )
+                after["status_detail"] = field(form.get("status_detail"))
+                check(
+                    after["status_detail"] in DETAILS,
+                    "Choose a supported status detail.",
+                )
+            else:
+                check(
+                    not row.get("status_detail")
+                    and before["status"] in STATUS
+                    and after["status"] in (*STATUS, *CLOSE),
+                    "Check the plan status model.",
+                )
+            if after["status"] in CLOSE:
+                check(
+                    form.get("close_ack") is True
+                    and form.get("children_reviewed") is True
+                    and before["target_date"] == after["target_date"],
+                    "Review child impacts, confirm closure and keep the target date unchanged.",
+                )
+                if after["status"] == CLOSE[1]:
+                    after["closed_reason"] = field(form.get("closed_reason"))
+                    check(
+                        after["closed_reason"] in kit.PLAN_CLOSED_REASONS,
+                        "Choose an approved cancellation reason.",
+                    )
             check(
-                before["status"] in STATUS
-                and after["status"] in STATUS
-                and kit.parse_date(after["target_date"])
-                and before != after,
+                kit.parse_date(after["target_date"]) and before != after,
                 "Select a changed open plan with a valid target date.",
             )
         else:
@@ -314,11 +421,11 @@ def read_request(data):
     return (
         "Read-only single record lookup. Never write or confirm. Return one JSON object with kind, account, account_id, target, complete and record. "
         "Set complete true only after checking all pages with zero or one exact match. Use null for no match. "
-        "For barrier creation include conflicts by case, title or product and reason. For pulses require the active fiscal period to match the target or report complete false. For open barriers omit resolution_reason. "
+        "For barrier creation include conflicts by case, title or product and reason. For pulses require the active fiscal period to match the target or report complete false. For open barriers omit resolution_reason. For active plans omit closed_reason. For item changes verify parent_id and item record_id. Never infer status detail. "
         "For an existing barrier creation match include record_id in record. Return exact record fields "
         + ", ".join(keys)
         + ". "
-        "If lookup JSON is unavailable, use one labelled card headed Action Plan Details, Adoption Barrier Details or Latest Customer Pulse with Account, Account ID, Complete: true, Plan ID or Barrier ID or Period, and every requested record field. No links. "
+        "If lookup JSON is unavailable, use one labelled card headed Action Plan Details, Action Item Details, Adoption Barrier Details or Latest Customer Pulse with Account, Account ID, Complete: true, Plan ID and Item ID for children, Plan ID or Barrier ID or Period otherwise, and every requested record field. No links. "
         "On any later change request return a JSON preview with kind, account, account_id, target, before and after. Use null for absent before. Exclude record_id, submitted_by and submission_date from before and after. Wait for explicit confirmation. "
         "After saving return kind, account, account_id, target, saved true and record_id except for a pulse."
         + record_cards.instructions(data["kind"])
@@ -338,7 +445,12 @@ def card_lookup(text):
     header = lines[0].removeprefix("**").removesuffix("**")
     require(
         header
-        in ("Action Plan Details", "Adoption Barrier Details", "Latest Customer Pulse"),
+        in (
+            "Action Plan Details",
+            "Adoption Barrier Details",
+            "Latest Customer Pulse",
+            "Action Item Details",
+        ),
         UNCERTAIN,
     )
     labels = {
@@ -374,6 +486,14 @@ def card_lookup(text):
             kind="pulse",
             target={"product": row.get("product"), "period": row.pop("period", "")},
         )
+    elif header == "Action Item Details":
+        result.update(
+            kind="item_update",
+            target={
+                "parent_id": row.pop("plan_id", ""),
+                "record_id": row.pop("item_id", ""),
+            },
+        )
     elif header == "Action Plan Details":
         result.update(kind="plan_update", target={"record_id": row.pop("plan_id", "")})
     else:
@@ -408,6 +528,11 @@ def verify_read(data, reply, demo, *, prior=False, known=""):
                 == set(data["after"]) | {"submitted_by", "submission_date"},
                 UNCERTAIN,
             )
+            require(
+                data.get("prior_author")
+                == subset(row, ("submitted_by", "submission_date")),
+                "Prior pulse attribution changed. Refresh the baseline.",
+            )
             row = subset(row, data["after"])
         require(
             row == data["before"],
@@ -425,7 +550,10 @@ def verify_read(data, reply, demo, *, prior=False, known=""):
             if data["kind"] == "barrier"
             else data["target"]["record_id"]
         )
-        require(record_id(rid, demo) and (not known or known == rid), UNCERTAIN)
+        require(
+            record_id(rid, demo, data["kind"]) and (not known or known == rid),
+            UNCERTAIN,
+        )
     require(row == expected, UNCERTAIN)
     return rid
 
@@ -436,6 +564,8 @@ class RecordFlow:
         self.kind = kind
         self.known = ""
         self.data = None
+        self.rechecked = False
+        self.attempted = True
 
     def draft(self, error=""):
         s = self.s
@@ -451,6 +581,7 @@ class RecordFlow:
                         "description",
                         "record_id",
                         "target_date",
+                        "status_detail",
                         "status",
                     ),
                 )
@@ -472,6 +603,25 @@ class RecordFlow:
                 for row in base["barriers"]
             ],
             statuses=STATUS,
+            closings=CLOSE,
+            closed_reasons=kit.PLAN_CLOSED_REASONS,
+            details=DETAILS,
+            item_states=ITEM_STATES,
+            children=[
+                {
+                    **subset(
+                        i, ("id", "action", "owner", "status", "due_date", "notes")
+                    ),
+                    "parent_id": plan["record_id"],
+                    "parent": plan["title"],
+                }
+                for plan in base["plans"]
+                if self.kind == "item_update"
+                and plan.get("items_complete") is True
+                and plan["status"] in (*STATUS, "Open")
+                for i in plan.get("items", [])
+                if i.get("status") in ITEM_STATES[:2]
+            ],
             reasons=[
                 r
                 for r in base["root_causes"]
@@ -614,10 +764,14 @@ class RecordFlow:
                     >= 45,
                     "Wait 45 seconds before recovery.",
                 )
+                if cur["state"] == "sent_unconfirmed":
+                    self.attempted = self.confirmation_attempted()
                 ids = {
                     e["note"].split()[-1]
                     for e in rows
-                    if e["note"].startswith("Record receipt aGte")
+                    if e["note"].startswith(
+                        ("Record receipt aGte", "Record receipt aICe")
+                    )
                 }
                 if cur["record_id"]:
                     ids.add(cur["record_id"])
@@ -640,6 +794,20 @@ class RecordFlow:
             == s.aid
             and s.review.base["account"] == s.account,
             "Wrong baseline.",
+        )
+
+    def confirmation_attempted(self):
+        """The initial dispatch alone is not evidence of an operator-approved save."""
+        s = self.s
+        path = s.run / f"confirmation-{digest(self.data)}.json"
+        if not path.is_file() or path.is_symlink():
+            return False
+        memo = kit.load_json(path)
+        return (
+            memo.get("intent") == digest(self.data)
+            and memo.get("tip") == s.tip()
+            and memo.get("message") == s.mid
+            and memo.get("command") == kit.sha256_text(s.msg["text"])
         )
 
     def resume(self):
@@ -697,6 +865,8 @@ class RecordFlow:
         require(
             s.tab.probe() == s.expected, "Assistant changed. Inspect before proceeding."
         )
+        if phase == "record_assist":
+            return self.observe(args)
         if phase == "record_verify":
             return self.finish(args)
         require(
@@ -723,12 +893,36 @@ class RecordFlow:
         if phase == "record_preview":
             typed = s.tab.prepare("write", "confirm")
             require(typed == {**s.expected, "text": "confirm"}, UNCERTAIN)
+            require(
+                s.tip() == s.bound_tip and time.monotonic() < s.expires,
+                "Approval expired or ledger changed before confirmation.",
+            )
+            kit.write_json_new(
+                s.run / f"confirmation-{digest(d)}.json",
+                {
+                    "intent": digest(d),
+                    "message": s.mid,
+                    "session": s.sid,
+                    "sequence": s.seq,
+                    "tip": s.bound_tip,
+                    "command": kit.sha256_text(s.msg["text"]),
+                    "preview": digest(s.expected),
+                    "at": datetime.now().astimezone().isoformat(),
+                },
+            )
             s.expected = typed
+        require(
+            time.monotonic() < s.expires,
+            "Approval expired before dispatch. Review the run.",
+        )
         s.expected = s.tab.dispatch(s.expected)
         reply, links = s.expected["turns"][-1]
-        require(not links, UNCERTAIN)
+        try:
+            clean = record_assist.normalize(reply, links, d, s.demo)
+            self.check_response(phase, clean)
+        except Stop:
+            return self.assist(phase, reply, links)
         if phase == "record_preflight":
-            verify_read(d, reply, s.demo, prior=True)
             prior_turn = s.expected
             offer = s.stage("record_request", "write", s.msg["text"], detail=reply)
             require(
@@ -738,7 +932,34 @@ class RecordFlow:
             s.move("pasted", "--readback", s.private_file(s.expected["text"]))
             s.bound_tip = s.tip()
             return offer
-        if phase in ("record_request", "record_preview"):
+        if phase == "record_request":
+            return s.offer("record_preview", "confirm", detail=reply)
+        if phase == "record_preview":
+            s.move(
+                "confirmed_unlinked",
+                "--note",
+                "Record receipt " + (self.known or "pulse"),
+            )
+            return s.stage("record_lookup", "write", read_request(d), fresh=True)
+        if not self.attempted:
+            return self.assist(phase, reply, links)
+        self.proof = kit.sha256_text(reply)
+        return {
+            **s.offer(
+                "record_verify",
+                "Compare the saved values before checking the ledger.",
+                detail=reply,
+            ),
+            "next_pulse": self.kind in ("plan_update", "barrier")
+            and s.mode != "reconcile",
+        }
+
+    def check_response(self, phase, reply):
+        d = self.data
+        s = self.s
+        if phase == "record_preflight":
+            verify_read(d, reply, s.demo, prior=True)
+        elif phase in ("record_request", "record_preview"):
             saved = phase == "record_preview"
             if reply.lstrip().startswith(("{", "\x60")):
                 value = parse_object(reply)
@@ -758,37 +979,90 @@ class RecordFlow:
                     )
             else:
                 self.known = record_cards.match_card(reply, d, receipt=saved)
-            if not saved:
-                return s.offer("record_preview", "confirm", detail=reply)
-            if self.kind != "pulse":
+            if saved and self.kind != "pulse":
                 require(
-                    record_id(self.known, s.demo)
+                    record_id(self.known, s.demo, self.kind)
                     and d["target"].get("record_id", self.known) == self.known,
                     UNCERTAIN,
                 )
-            s.move(
-                "confirmed_unlinked",
-                "--note",
-                "Record receipt " + (self.known or "pulse"),
-            )
-            return s.stage("record_lookup", "write", read_request(d), fresh=True)
-        self.rid = verify_read(d, reply, s.demo, known=self.known)
-        self.proof = kit.sha256_text(reply)
+        else:
+            self.rid = verify_read(d, reply, s.demo, known=self.known)
+
+    def assist(self, phase, reply, links):
+        s = self.s
+        self.validate()
+        self.observation = record_assist.report(
+            self.data, phase, reply, self.known, links, s.demo
+        )
+        self.response_hash = digest(s.expected)
+        self.retry_allowed = (
+            phase == "record_lookup" and not self.rechecked and self.attempted
+        )
+        text = {
+            "record_preflight": "Preflight stopped. No change request sent. Refresh the account baseline before a new decision.",
+            "record_request": "Preview could not be confirmed. No confirmation sent. Inspect the current conversation and reconcile before doing anything else.",
+            "record_preview": "Save receipt uncertain. Do not submit again. Inspect the record and use ledger recovery.",
+            "record_lookup": "Lookup differs or is incomplete. The ledger remains unresolved. Check the authoritative record before another read.",
+        }[phase]
+        if not self.attempted:
+            text = "No confirmation attempt is recorded. Inspect who made the change in CSConsole. A matching record cannot verify this submission."
         return {
-            **s.offer(
-                "record_verify",
-                "Compare the saved values before checking the ledger.",
-                detail=reply,
-            ),
-            "next_pulse": self.kind in ("plan_update", "barrier")
-            and s.mode != "reconcile",
+            **s.offer("record_assist", text),
+            **self.observation,
+            "retry_allowed": self.retry_allowed,
+            "target": self.data["target"],
+            "expected_values": self.data[
+                "before" if phase == "record_preflight" else "after"
+            ],
+            "known_id": self.known
+            if phase == "record_lookup" and record_id(self.known, s.demo, self.kind)
+            else "",
         }
+
+    def observe(self, args):
+        s = self.s
+        self.validate()
+        form = args.get("decision")
+        require(
+            isinstance(form, dict)
+            and form.get("inspected") is True
+            and self.response_hash == digest(s.expected),
+            UNCERTAIN,
+        )
+        result = form.get("finding")
+        require(result in ("match", "different", "unknown"), UNCERTAIN)
+        # Record a human observation only. No ledger transition, editable reply or send.
+        note = {
+            "session": s.sid,
+            "sequence": s.seq,
+            "at": datetime.now().astimezone().isoformat(),
+            "intent": digest(self.data),
+            "response": self.response_hash,
+            "tip": s.tip(),
+            "diagnostic": self.observation["diagnostic"],
+            "finding": result,
+        }
+        kit.write_json_new(s.run / f"observation-{s.sid}-{s.seq}.json", note)
+        if self.retry_allowed and result == "match" and form.get("read_again") is True:
+            self.rechecked = True
+            return s.stage(
+                "record_lookup", "write", read_request(self.data), fresh=True
+            )
+        return s.offer(
+            "manual_review",
+            "Manual observation recorded locally. No ledger status changed. Inspect unresolved entries before continuing.",
+            terminal=True,
+        )
 
     def finish(self, args):
         s = self.s
         d = self.data
         state = self.validate()["state"]
         if state == "sent_unconfirmed":
+            require(
+                self.confirmation_attempted(),
+                "Missing confirmation history. Inspect the record manually.",
+            )
             s.move("unclear", "--note", "Recovered through fresh lookup " + self.proof)
         if state != "linked":
             flags = ["--record-id", self.rid]

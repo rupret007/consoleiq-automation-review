@@ -1,0 +1,275 @@
+"""Fictional response variations, replay controls and operator-only findings."""
+
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from scripts import cockpit_records as rec
+from scripts import record_assist as assist
+from scripts.browser_workflow import Stop
+from scripts.cockpit_plan import ReviewError
+from scripts.record_cards import match_card
+
+RID = "aGteSIM00000000011"
+CHILD = "aICeSIM00000000021"
+DATA = {
+    "kind": "plan_update",
+    "target": {"record_id": RID},
+    "account": "Example",
+    "account_id": "example-id",
+    "before": {"description": "Before"},
+    "after": {"description": "After"},
+}
+TABLE = f"""Here is the preview:
+**Action Plan Update Preview**
+| Field | Value |
+|---|---|
+| Account | Example |
+| Account ID | example-id |
+| Plan ID | {RID} |
+| Current Description | Before |
+| Description | After |
+| Confirmation Required | Yes |"""
+URL = f"https://csconsole.example.com/lightning/r/C360_CS_Task__c/{RID}/view"
+
+
+def test_exact_variants():
+    for text, links in (
+        (TABLE, []),
+        (TABLE + f"\n[View Action Plan in CSConsole]({URL})", []),
+        (TABLE + "\nView Action Plan in CSConsole", [URL]),
+    ):
+        assert (
+            match_card(assist.normalize(text, links, DATA, True), DATA, receipt=False)
+            == ""
+        )
+    tsv = "\n".join(
+        "\t".join(cell.strip() for cell in s.strip("|").split("|"))
+        if s.startswith("|")
+        else s
+        for s in TABLE.splitlines()
+        if not s.startswith("|---")
+    )
+    assert match_card(assist.normalize(tsv, [], DATA, True), DATA, receipt=False) == ""
+
+
+@pytest.mark.parametrize(
+    "text,links",
+    [
+        (TABLE, [URL]),
+        (TABLE + "\nView Action Plan in CSConsole", [URL + "?foo"]),
+        (TABLE + "\nView Action Plan in CSConsole", [URL, URL]),
+        (TABLE + "\n| Account | Example |", []),
+        (TABLE.replace("After", "Earlier"), []),
+        (TABLE.replace("After", "A\u200bfter"), []),
+        (TABLE.replace("Field | Value", "Value | Field"), []),
+        (TABLE + "\nYes", []),
+        (TABLE.replace("preview:", "receipt:"), []),
+    ],
+)
+def test_conflicts_are_not_formatting(text, links):
+    with pytest.raises(Stop):
+        match_card(assist.normalize(text, links, DATA, True), DATA, receipt=False)
+
+
+def test_comparison_and_redacted_report():
+    base = {**rec.identity(DATA), "complete": True, "record": {}}
+    for row, expected in (
+        ({}, "missing"),
+        ({"description": "secret-value"}, "conflict"),
+    ):
+        report = assist.report(
+            DATA, "record_lookup", json.dumps({**base, "record": row}), RID, [], True
+        )
+        assert report["diagnostic"]["result"] == expected
+        assert not any(
+            key in json.dumps(report["diagnostic"])
+            for key in ("secret-value", "Example", RID)
+        )
+    report = assist.report(
+        DATA,
+        "record_lookup",
+        json.dumps(
+            {**base, "account": "Elsewhere", "record": {"description": "other-account"}}
+        ),
+        RID,
+        [],
+        True,
+    )
+    assert not report["rows"] and "other-account" not in json.dumps(report)
+
+
+def test_manual_conflict_cannot_authorize_retry_or_mark_checked(tmp_path):
+    s = Mock(run=tmp_path, expected={"turn": "one"}, sid="abc", seq=2)
+    s.tip.return_value = "tip"
+    flow = rec.RecordFlow(s, "plan_update")
+    flow.data = DATA
+    flow.validate = Mock()
+    flow.response_hash = rec.digest(s.expected)
+    flow.retry_allowed = True
+    flow.observation = {"diagnostic": {"result": "conflict"}}
+    args = {"decision": {"inspected": True, "finding": "different", "read_again": True}}
+    flow.observe(args)
+    s.move.assert_not_called()
+    s.stage.assert_not_called()
+    note = json.loads(next(tmp_path.glob("observation-*.json")).read_text())
+    assert note["finding"] == "different" and note["tip"] == "tip"
+    s.expected = {"turn": "two"}
+    with pytest.raises(Stop):
+        flow.observe(args)
+    assert not flow.confirmation_attempted()
+
+
+def test_prior_pulse_author_and_date_must_match():
+    d = {
+        **DATA,
+        "kind": "pulse",
+        "target": {"period": "Q2 FY27", "product": "Contact Center"},
+        "prior_author": {
+            "submitted_by": "Pat Example",
+            "submission_date": "2026-12-12",
+        },
+        "before": {"color": "Gray"},
+        "after": {"color": "Yellow"},
+    }
+    row = {**d["before"], **d["prior_author"]}
+
+    def read(fields):
+        return rec.verify_read(
+            d,
+            json.dumps({**rec.identity(d), "complete": True, "record": fields}),
+            True,
+            prior=True,
+        )
+
+    assert read(row) == ""
+    for bad in ({"submitted_by": "Another Example"}, {"submission_date": "2026-12-13"}):
+        with pytest.raises(Stop):
+            read({**row, **bad})
+
+
+def test_plan_status_models_and_child_identity():
+    product = "Contact Center"
+    item = {
+        "id": CHILD,
+        "action": "Validate",
+        "due_date": "2026-12-22",
+        "notes": "",
+        "status": "In Progress",
+        "owner": "Pat Example",
+    }
+    row = {
+        "product": product,
+        "record_id": RID,
+        "status": "On Track",
+        "title": "Review",
+        "target_date": "2026-12-22",
+        "description": "Prior",
+        "items_complete": True,
+        "items": [item],
+    }
+    base = {"plans": [row], "owned_products": [product]}
+    s = SimpleNamespace(
+        review=SimpleNamespace(base=base, source="test"),
+        ws="start",
+        we="end",
+        account="Example",
+        aid="fiction",
+        demo=True,
+    )
+    form = {
+        "reviewed": True,
+        "record_id": RID,
+        "status": rec.CLOSE[0],
+        "target_date": row["target_date"],
+        "description": "Verified",
+    }
+    with pytest.raises(ReviewError):
+        rec.build(s, "plan_update", form)
+    form.update(close_ack=True, children_reviewed=True)
+    assert rec.build(s, "plan_update", form)["after"]["status"] == rec.CLOSE[0]
+    row.update(status="Open", status_detail="On Track")
+    d = rec.build(
+        s, "plan_update", {**form, "status": "Open", "status_detail": "At Risk"}
+    )
+    assert "Status Detail: At Risk" in rec.command(
+        "plan_update", "Example", "fiction", d
+    )
+    with pytest.raises(ReviewError):
+        rec.build(
+            s, "plan_update", {**form, "status": "On Track", "status_detail": "At Risk"}
+        )
+    request = {
+        "parent_id": RID,
+        "record_id": CHILD,
+        "reviewed": True,
+        "status": "Completed",
+        "due_date": item["due_date"],
+        "notes": "Done",
+        "close_ack": True,
+    }
+    assert rec.build(s, "item_update", request)["target"] == {
+        "record_id": CHILD,
+        "parent_id": RID,
+    }
+    for bad in ({"parent_id": CHILD}, {"record_id": RID}, {"close_ack": False}):
+        with pytest.raises(ReviewError):
+            rec.build(s, "item_update", {**request, **bad})
+    row["items_complete"] = False
+    with pytest.raises(ReviewError):
+        rec.build(s, "item_update", request)
+
+
+def test_untrusted_escapes_and_links_do_not_survive_comparison():
+    raw = {
+        **rec.identity(DATA),
+        "complete": True,
+        "record": {"description": "hidden\u202evalue"},
+    }
+    report = assist.report(DATA, "record_lookup", json.dumps(raw), RID, [], True)
+    assert report["rows"] == []
+    with pytest.raises(Stop):
+        rec.parse_object(json.dumps(raw))
+    with pytest.raises(Stop):
+        assist.normalize(
+            TABLE + "\nView Action Plan in CSConsole",
+            [URL],
+            {**DATA, "target": {"record_id": RID + "?"}},
+            True,
+        )
+
+
+def test_readiness_reports_configuration_only(monkeypatch):
+    from scripts.guided_browser import Host
+
+    monkeypatch.delenv("CONSOLEIQ_BROWSER_MODE", raising=False)
+    host = Host("standalone_cockpit")
+    result = host.handle({"action": "readiness", "mode": "sandbox"})
+    assert result["mode"] == "rehearsal" and host.active is None
+    assert result["checks"]["Guided server only"]
+    assert all(type(value) is bool for value in result["checks"].values())
+
+
+def test_ledger_needs_confirmation_attempt_for_recovery(tmp_path):
+    s = Mock(run=tmp_path, mid="one", msg={"text": "command"})
+    s.tip.return_value = "prior"
+    flow = rec.RecordFlow(s, "plan_update")
+    flow.data = DATA
+    token = rec.digest(DATA)
+    path = tmp_path / f"confirmation-{token}.json"
+    assert not flow.confirmation_attempted()
+    path.write_text(
+        json.dumps(
+            {
+                "intent": token,
+                "command": rec.kit.sha256_text("command"),
+                "tip": "prior",
+                "message": "one",
+            }
+        )
+    )
+    assert flow.confirmation_attempted()
+    s.tip.return_value = "changed"
+    assert not flow.confirmation_attempted()

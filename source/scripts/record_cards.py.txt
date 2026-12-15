@@ -5,6 +5,7 @@ import re
 from scripts.browser_workflow import require
 
 HEADINGS = {
+    "item_update": "Action Item Update",
     "plan_update": "Action Plan Update",
     "barrier": "Adoption Barrier Creation",
     "resolve": "Adoption Barrier Resolution",
@@ -15,6 +16,7 @@ ERROR = "Unrecognized or conflicting record card. Inspect the conversation and r
 
 def instructions(kind):
     target = {
+        "item_update": "Plan ID and Item ID",
         "pulse": "Period",
         "plan_update": "Plan ID",
         "resolve": "Barrier ID",
@@ -54,6 +56,19 @@ def match_card(text, data, *, receipt):
     title = HEADINGS[kind] + (" Receipt" if receipt else " Preview")
     require(lines and lines[0] in (title, f"**{title}**"), ERROR)
     actual = read_fields(lines[1:])
+    expected = expected_fields(data, receipt)
+    rid = ""
+    if kind == "barrier" and receipt:
+        rid = actual.pop("barrier_id", "")
+        require(rid, ERROR)
+    elif kind in ("plan_update", "resolve", "item_update"):
+        rid = data["target"]["record_id"]
+    require(actual == expected, ERROR)
+    return rid if receipt else ""
+
+
+def expected_fields(data, receipt):
+    kind = data["kind"]
     expected = {
         "account": data["account"],
         "account_id": data["account_id"],
@@ -73,16 +88,14 @@ def match_card(text, data, *, receipt):
                 for key, value in data["before"].items()
             }
         )
-    rid = ""
     if kind == "pulse":
         expected["period"] = data["target"]["period"]
-    elif kind == "barrier":
-        if receipt:
-            rid = actual.pop("barrier_id", "")
-            require(rid, ERROR)
-    else:
-        key = "plan_id" if kind == "plan_update" else "barrier_id"
-        rid = actual.get(key, "")
-        expected[key] = data["target"]["record_id"]
-    require(actual == expected, ERROR)
-    return rid if receipt else ""
+    elif kind == "item_update":
+        expected.update(
+            plan_id=data["target"]["parent_id"], item_id=data["target"]["record_id"]
+        )
+    elif kind != "barrier":
+        expected["plan_id" if kind == "plan_update" else "barrier_id"] = data["target"][
+            "record_id"
+        ]
+    return expected

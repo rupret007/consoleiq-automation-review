@@ -190,7 +190,8 @@ class Session:
                 and (
                     (
                         self.compose
-                        and self.operation in ("plan_update", "barrier", "resolve")
+                        and self.operation
+                        in ("plan_update", "barrier", "resolve", "item_update")
                     )
                     or (self.mode == "plan" and self.operation == "pulse")
                 )
@@ -262,6 +263,7 @@ class Session:
                     mock.assistant.records = RecordAssistant(
                         mock.assistant.account_snapshot
                     )
+                    mock.assistant.records.drill = args.get("drill") is True
             mock.assistant.seed_owned_products(
                 self.account, self.fixture["baseline"]["owned_products"]
             )
@@ -665,7 +667,12 @@ class Session:
             return self.stage(
                 "baseline",
                 "write",
-                cockpit_plan.baseline_request(self.account, self.aid),
+                cockpit_plan.baseline_request(self.account, self.aid)
+                + (
+                    " Include items_complete and full items (id, action, status, owner, due_date, notes) per parent."
+                    if self.operation == "item_update"
+                    else ""
+                ),
                 fresh=True,
                 detail=coverage_summary(packet["customer_evidence_packet"]),
             )
@@ -795,6 +802,10 @@ class Host:
                     }
                 except (KeyError, OSError, ValueError, TypeError, kit.KitError, Stop):
                     return {"ok": False, "message": "No verified work queue available."}
+            if action == "readiness" and self.owner == "standalone_cockpit":
+                from scripts.record_assist import readiness
+
+                return {"ok": True, **readiness(self.modes)}
             if action == "modes":
                 return {"ok": True, "modes": list(self.modes)}
             if action == "start":

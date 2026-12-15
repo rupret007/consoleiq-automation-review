@@ -13,7 +13,9 @@ from scripts.record_fixture import RecordAssistant
 
 
 @pytest.mark.skipif(os.getenv("CONSOLEIQ_TEST_GUIDED") != "1", reason="Opt-in Chromium")
-@pytest.mark.parametrize("operation", ["plan_update", "resolve", "barrier"])
+@pytest.mark.parametrize(
+    "operation", ["plan_update", "resolve", "barrier", "item_update", "cancel"]
+)
 def test_record_ui(tmp_path, monkeypatch, operation):
     from playwright.sync_api import expect, sync_playwright
 
@@ -33,7 +35,12 @@ def test_record_ui(tmp_path, monkeypatch, operation):
             page.set_default_timeout(45000)
             page.goto(f"http://127.0.0.1:{srv.server_port}/?tab=runs")
             page.click("#guide-panel summary")
-            page.select_option("#record-operation", operation)
+            page.select_option(
+                "#record-operation",
+                "plan_update" if operation == "cancel" else operation,
+            )
+            if operation == "resolve":
+                page.check("#record-drill")
             page.click("#record-demo")
             steps = [
                 "record_draft",
@@ -43,6 +50,7 @@ def test_record_ui(tmp_path, monkeypatch, operation):
                 "record_request",
                 "record_preview",
                 "record_lookup",
+                *(["record_assist", "record_lookup"] if operation == "resolve" else []),
                 "record_verify",
             ]
             for i, step in enumerate(
@@ -71,6 +79,13 @@ def test_record_ui(tmp_path, monkeypatch, operation):
                         )
                         page.check("#record-permanent")
                         page.check("#record-supersede")
+                    elif operation == "item_update":
+                        page.select_option("#record-record_id", index=1)
+                        page.select_option("#record-status", "Completed")
+                        page.fill(
+                            "#record-notes", "Customer verified transfer behavior."
+                        )
+                        page.check("#record-close_ack")
                     else:
                         if operation == "barrier":
                             for key in ("product", "reason", "severity", "candidate"):
@@ -85,6 +100,13 @@ def test_record_ui(tmp_path, monkeypatch, operation):
                                 )
                                 for key in ("accepted", "stable", "deployed"):
                                     page.check("#record-" + key)
+                            elif operation == "cancel":
+                                page.select_option(
+                                    "#record-status", "Closed - Cancelled"
+                                )
+                                page.select_option("#record-closed_reason", "Duplicate")
+                                page.check("#record-close_ack")
+                                page.check("#record-children_reviewed")
                             else:
                                 page.fill("#record-target_date", "2026-12-25")
                         page.fill(
@@ -97,10 +119,31 @@ def test_record_ui(tmp_path, monkeypatch, operation):
                 if step == "record_stage":
                     assert page.locator(".record-compare .changed").count() > 0
                 if step == "record_preview":
-                    assert "Confirmation Required: Yes" in page.inner_text("#guide-turn")
+                    assert "Confirmation Required" in page.inner_text("#guide-turn")
                     session = srv._browser_host.active
                     assert session.entries()[-1]["to"] == "sent_unconfirmed"
+                if step == "record_assist":
+                    assert "missing" in page.inner_text("#guide-turn")
+                    assert json.loads(page.text_content("#guide-safe-report")) == {
+                        "operation": "resolve",
+                        "result": "missing",
+                        "phase": "record_lookup",
+                        "missing": 1,
+                        "conflicts": 0,
+                    }
+                    assert session.entries()[-1]["to"] == "confirmed_unlinked"
+                    page.select_option("#assist-result", "match")
+                    page.check("#assist-again")
+                    page.check("#assist-ack")
                 if step == "record_verify":
+                    if operation == "resolve":
+                        assert len(list(session.run.glob("observation-*.json"))) == 1
+                        assert (
+                            sum(
+                                e["to"] == "sent_unconfirmed" for e in session.entries()
+                            )
+                            == 1
+                        )
                     assert session.entries()[-1]["to"] == "confirmed_unlinked"
                 page.fill("#guide-name", "BU - ACME ENTERPRISE CORP")
                 page.click("#guide-approve")
@@ -165,7 +208,7 @@ def test_disconnect_after_save_reconciles_without_replay(monkeypatch):
         s.flow = records.RecordFlow(s, "plan_update")
         with pytest.raises(Stop, match="45"):
             s.flow.load(s.mid, s.tip())
-        monkeypatch.setattr(records, "time", Mock(time=lambda: time.time() + 60))
+        monkeypatch.setattr(records, "time", Mock(wraps=time, time=lambda: time.time() + 60))
         s.flow.load(s.mid, s.tip())
         turn = s.flow.resume()
         assert turn["phase"] == "record_lookup"
@@ -229,7 +272,7 @@ def test_pulse_requires_exact_period_operator_and_prior_approval():
     }
     base = {
         "owned_products": [product],
-        "pulses": [{**form, "color": "Gray"}],
+        "pulses": [{**form, "color": "Gray", "submission_date": "2026-12-07"}],
         "barriers": [],
     }
     entries = [{"id": "P1", "kind": "plan", "account": "Example", "to": "checked"}]

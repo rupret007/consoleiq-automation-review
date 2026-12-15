@@ -18,8 +18,8 @@ def baseline_request(account, aid):
         f'Read-only account baseline for BU "{account}" (ID: {aid}). '
         "Never create, update, confirm, close or send anything. Read all pages. "
         "Return one JSON object with account, account_id, complete, truncated, "
-        "plans (each with product, title, status, target_date, record_id, description, sr_numbers, defect_ids), "
-        "barriers (record_id, title, status, product, description, reason, sr_numbers, defect_ids), pulses (product, color, period, category, comment), "
+        "plans (each with product, title, status, separate status_detail if stored, target_date, record_id, description, sr_numbers, defect_ids), "
+        "barriers (record_id, title, status, product, description, reason, sr_numbers, defect_ids), pulses (product, color, period, category, comment, submitted_by, submission_date), "
         "templates, root_causes, products and owned_products as lists of names. "
         "Use exact stored values. Use empty lists only for verified empty results. "
         "If any list is unavailable, ambiguous or partial, set complete=false and truncated=true."

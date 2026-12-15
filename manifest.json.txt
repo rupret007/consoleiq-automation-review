@@ -40,7 +40,7 @@
         "record": 0,
         "sandbox": 0
       },
-      "sha256": "a89847de6de5d858baeb0714aaaddf38064049c6d3af565201ce3c72478bbafa"
+      "sha256": "e860069513e70f66de7d8e1f4131879fe1f64fcaecd8577cc97727299cd9c97c"
     },
     "source/csconsole_myagent/local_app.py.txt": {
       "excerpt": true,
@@ -54,7 +54,7 @@
         "record": 0,
         "sandbox": 0
       },
-      "sha256": "12077a0f75c5eafd4764283fbc764d654c28a83c267bcb43bcacfed7a68691ad"
+      "sha256": "51b7b2a71a1e6fd6fbb355cb38b4b9b2d11806ffe8a0bcc1ff0052a659b15167"
     },
     "source/docs/RECORD_CARD_GOAL.md.txt": {
       "excerpt": false,
@@ -69,6 +69,20 @@
         "sandbox": 0
       },
       "sha256": "80f92ec0fc58b9b3d2a07352d28f4ee9c68557cb23cadbf3f175840b0712de4e"
+    },
+    "source/docs/RESILIENT_BROWSER_GOAL.md.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "branch": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0,
+        "sandbox": 0
+      },
+      "sha256": "dda9d39e007be3f63ab9f288f05cdb46fd0196aaf504fcec4d0fa27403c8015a"
     },
     "source/scripts/automation_mcp.py.txt": {
       "excerpt": false,
@@ -138,7 +152,7 @@
         "record": 0,
         "sandbox": 0
       },
-      "sha256": "415c5d28005a702bdfa02c19ccf381baa0b8c9f4827ce5ea1e2eaea76a4ca1fd"
+      "sha256": "15e364631ea530d8e05e042c310cc4a1682cee6dea5f4b02f0f980c6d9ebdc52"
     },
     "source/scripts/cockpit_records.py.txt": {
       "excerpt": false,
@@ -152,7 +166,7 @@
         "record": 0,
         "sandbox": 0
       },
-      "sha256": "72303b0101b8f87529fd55aec0e5d086e27b85448bb350514054c9e0d7488648"
+      "sha256": "6cbe1ff6d1ba3b2e1d02d45bbe030650ea7544da973986c515514dd328ffac84"
     },
     "source/scripts/controlled_tab.py.txt": {
       "excerpt": false,
@@ -180,7 +194,7 @@
         "record": 0,
         "sandbox": 0
       },
-      "sha256": "05ae5a4129d2d07a64c14a35ba99b99fcf4aeea7193d9b22fc876167f34f4a83"
+      "sha256": "b91e94f0bd4d0f777983dd5e408fdd69ddc331cfc6b2975d2b7260b0bb0f2702"
     },
     "source/scripts/plan_review.py.txt": {
       "excerpt": false,
@@ -196,6 +210,20 @@
       },
       "sha256": "06bf489c90c91dc6ad8df6ab613613a8efa1e5f31daab572980d5ca2d5826f1c"
     },
+    "source/scripts/record_assist.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "branch": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 1,
+        "record": 0,
+        "sandbox": 0
+      },
+      "sha256": "c5b4fbed11885f95ff8e85de32b33f34d397f0e2cc625d9e33b246a3e097677e"
+    },
     "source/scripts/record_cards.py.txt": {
       "excerpt": false,
       "replaced": {
@@ -208,7 +236,7 @@
         "record": 0,
         "sandbox": 0
       },
-      "sha256": "9b756731e85d8a0a5106b8983e483b23804f881d70de91a367e34c2d5e1916ab"
+      "sha256": "4e55accff54e9990a9d88bdf8ab0005739c60940c126a35dda57699cb353355c"
     },
     "source/scripts/record_fixture.py.txt": {
       "excerpt": false,
@@ -222,7 +250,7 @@
         "record": 0,
         "sandbox": 0
       },
-      "sha256": "e38957b2abcfe42d85c25b44168e7ebd395a5577c30da56d2c431826a92762a9"
+      "sha256": "530b365e1593000b85415c361472e4b124bb045bdf00391dae7490c5a1eda079"
     },
     "source/scripts/run_controller.py.txt": {
       "excerpt": false,
@@ -278,7 +306,7 @@
         "record": 0,
         "sandbox": 0
       },
-      "sha256": "fef95edd5f23b846d8a6a5471372b7b707b08477ff49b9d2c3790b533cc18211"
+      "sha256": "7be94ce33166f395aaa0c991fc519f1251629f8815763eaa8a22b0de34d9fce7"
     },
     "source/tests/test_guided_browser.py.txt": {
       "excerpt": false,
@@ -293,6 +321,20 @@
         "sandbox": 0
       },
       "sha256": "1cee64e517ac187df5d509729ba0e45fd0f64da814d19ecf12748d967c7f4de9"
+    },
+    "source/tests/test_record_assist.py.txt": {
+      "excerpt": false,
+      "replaced": {
+        "account": 0,
+        "assistant": 0,
+        "branch": 0,
+        "contact": 0,
+        "home": 0,
+        "host": 0,
+        "record": 0,
+        "sandbox": 0
+      },
+      "sha256": "b6cb55b24a07f0f375a399b7ccbc7cedd4bc0c4818b91ab7e1acc6075d10e57d"
     },
     "source/tests/test_record_cards.py.txt": {
       "excerpt": false,
@@ -309,6 +351,6 @@
       "sha256": "9cca0d1c7e1c22698e6082b12d0d5f9e095d989b474997c1e1c010ac0df73d24"
     }
   },
-  "source": "21ff9b676f7d316c9db009c2cea764886a9c848e",
+  "source": "0153beff796b56fbb37a5dce437682a30f51c7ab",
   "status": "Sanitized static review. Text only. No private history or executable distribution."
 }

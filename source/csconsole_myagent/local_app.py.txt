@@ -11309,11 +11309,60 @@ function planEditor(box, r) {
   };
 }
 
+function inspectRecord(box,r) {
+  const section=el("section","record-compare");
+  box.append(section);
+  const d=r.diagnostic;
+  section.append(el("h4","","Check the record in CSConsole · "+d.result),
+    el("p","",r.text),el("p","","Check account, record ID or pulse period, product, last modifier and date. Keep the assistant conversation open. Never repeat the write."),
+    el("pre","",JSON.stringify(r.target,null,2)));
+  if(r.known_id) section.append(el("p","","Receipt ID · "+r.known_id));
+  if(r.rows.length) {
+    const table=el("table","");
+    const head=table.createTHead().insertRow();
+    for(const name of ["Field","Expected","Observed","Comparison"]) head.append(el("th","",name));
+    const body=table.createTBody();
+    for(const item of r.rows) {
+      const row=body.insertRow();
+      if(item.status!=="match") row.className="changed";
+      for(const value of [item.field.replaceAll("_"," "),item.expected??"—",item.observed??"—",item.status]) row.append(el("td","",String(value)));
+    }
+    section.append(table);
+  } else section.append(el("p","","This reply could not be tied to a reliable comparison. Only local values are shown."),el("pre","",JSON.stringify(r.expected_values,null,2)));
+  const details=el("details","");
+  const report=el("pre","",JSON.stringify(d,null,2));
+  report.id="guide-safe-report";
+  const download=el("button","btn-secondary btn-sm","Download diagnostic");
+  download.type="button";
+  download.onclick=()=>{
+    const file=URL.createObjectURL(new Blob([report.textContent],{type:"application/json"}));
+    const a=el("a","");a.href=file;a.download="consoleiq-review.json";a.click();
+    setTimeout(()=>URL.revokeObjectURL(file),1000);
+  };
+  details.append(el("summary","","Diagnostic without record values"),report,download);
+  section.append(details);
+  const form=el("form","plan-editor");
+  form.onsubmit=e=>e.preventDefault();
+  const label=el("label","","What did you find in CSConsole?");
+  const choice=el("select","");choice.id="assist-result";choice.required=true;
+  for(const [v,t] of [["","Choose…"],["match","I verified the expected values directly"],["different","The values differ or the record is missing"],["unknown","I could not verify a unique record"]]) choice.append(new Option(t,v));
+  label.append(choice);
+  form.append(label);
+  const recheck=el("input","");recheck.type="checkbox";recheck.id="assist-again";
+  const more=el("label","guide-child");more.append(recheck,el("span","","Prepare a new read-only lookup for separate approval"));
+  more.hidden=true;
+  choice.onchange=()=>{more.hidden=choice.value!=="match";recheck.checked=false;};
+  if(r.retry_allowed) form.append(more);
+  const acknowledge=el("input","");acknowledge.type="checkbox";acknowledge.required=true;acknowledge.id="assist-ack";
+  const ack=el("label","guide-child");ack.append(acknowledge,el("span","","Record my finding locally. This does not mark the record checked."));
+  form.append(ack);section.append(form);
+  return ()=>form.reportValidity()?{finding:choice.value,inspected:acknowledge.checked,read_again:recheck.checked}:null;
+}
 function compareRecord(box,raw) {
   const d=JSON.parse(raw);
-  const labels={barrier:"Create adoption barrier",resolve:"Resolve adoption barrier",plan_update:"Update Action Plan",pulse:"Submit permanent Customer Pulse"};
+  const labels={item_update:"Update Action Item",barrier:"Create adoption barrier",resolve:"Resolve adoption barrier",plan_update:"Update Action Plan",pulse:"Submit permanent Customer Pulse"};
   const section=el("section","record-compare");
-  section.append(el("h4","",labels[d.kind]),el("p","",[d.account,d.target.record_id,d.target.period].filter(Boolean).join(" · ")));
+  section.append(el("h4","",labels[d.kind]),el("p","",[d.account,d.target.parent_id,d.target.record_id,d.target.period].filter(Boolean).join(" · ")));
   const table=el("table","");
   const header=table.createTHead().insertRow();
   for(const title of ["Field","Current","Proposed"]) header.append(el("th","",title));
@@ -11359,6 +11408,7 @@ function recordEditor(box,r) {
     form.prepend(el("p","","A pulse is permanent. Confirm the active fiscal quarter and your display name. This cannot be undone."));
     input("product","Owned product",m.products);
     input("color","Customer health",m.colors);
+    form.append(el("p","muted","Check active blockers, production stability and customer acceptance. Green requires confirmed stability and no known open barrier for this product. A sandbox pass alone is insufficient."));
     input("category","Category",m.categories);
     input("period","Active period (Q2 FY27)",null,"text",r.mode==="rehearsal"?"Q2 FY27":"");
     input("submitted_by","Submitted by",null,"text",r.mode==="rehearsal"?"Pat Example":"");
@@ -11373,13 +11423,40 @@ function recordEditor(box,r) {
     input("reason","Barrier reason",m.reasons);
     input("description","Customer impact and blocked workflow").maxLength=255;
     check("blocked","I verified a current adoption blocker and checked for duplicates");
+  } else if(op==="item_update") {
+    const items=m.children.map(i=>({...i,record_id:i.id,title:i.parent+" · "+i.action+" · "+i.id}));
+    const picker=input("record_id","Existing child action",items);
+    const parent=input("parent_id","Parent plan ID");parent.readOnly=true;
+    input("status","Action status",m.item_states);
+    input("due_date","Due date",null,"date");
+    input("notes","Action notes (400 characters)").maxLength=400;
+    check("close_ack","I verified the completed action");
+    const current=el("pre","");form.append(current);
+    function showItem(reset) {
+      const row=items.find(i=>i.id===picker.value);
+      parent.value=row?.parent_id||"";
+      current.textContent=row?JSON.stringify(row,null,2):"Select one action from a complete item list.";
+      if(reset) {
+        for(const k of ["status","due_date","notes"]) fields[k].value=row?.[k]||"";
+        fields.close_ack.checked=false;
+        if(fields.reviewed)fields.reviewed.checked=false;
+      }
+      fields.close_ack.required=fields.status.value==="Completed";
+    }
+    picker.onchange=()=>showItem(true);
+    fields.status.onchange=()=>{fields.close_ack.checked=false;showItem(false);};
+    showItem(false);
   } else {
-    const plan=op==="plan_update", rows=plan?m.plans.filter(x=>m.statuses.includes(x.status)):m.barriers.filter(x=>x.status==="Open");
+    const plan=op==="plan_update", rows=plan?m.plans.filter(x=>m.statuses.includes(x.status)||x.status==="Open"):m.barriers.filter(x=>x.status==="Open");
     const picker=input("record_id",plan?"Existing Action Plan":"Open adoption barrier",rows.map(x=>({...x,title:x.title+" · "+x.record_id})));
     const current=el("pre","");
     form.append(current);
     if(plan) {
-      input("status","Plan status",m.statuses);
+      input("status","Plan status",[...m.statuses,...m.closings,"Open"]);
+      input("status_detail","Status detail",m.details);
+      input("closed_reason","Cancellation reason",m.closed_reasons);
+      check("children_reviewed","I reviewed the impact on all child actions");
+      check("close_ack","I authorize closing this plan");
       input("target_date","Target date",null,"date");
     } else {
       input("evidence","Production observation and acceptance evidence");
@@ -11388,16 +11465,41 @@ function recordEditor(box,r) {
       check("accepted","Customer confirmed recovery");
     }
     input("description","Updated description (255 characters)").maxLength=255;
+    function showStatus() {
+      const separate=rows.find(x=>x.record_id===picker.value)?.status==="Open";
+      const closing=m.closings.includes(fields.status.value);
+      for(const option of fields.status.options) option.disabled=!!option.value && ((option.value==="Open")!==separate);
+      for(const [key,show] of Object.entries({status_detail:separate,closed_reason:fields.status.value===m.closings[1],children_reviewed:closing,close_ack:closing})) {
+        fields[key].required=show;
+        fields[key].parentElement.hidden=!show;
+      }
+      fields.target_date.readOnly=closing;
+      if(closing) fields.target_date.value=rows.find(x=>x.record_id===picker.value)?.target_date||"";
+    }
+    if(plan) fields.status.onchange=()=>{fields.children_reviewed.checked=false;fields.close_ack.checked=false;showStatus();};
     function select(reset) {
       const row=rows.find(x=>x.record_id===picker.value);
       current.textContent=row?JSON.stringify(row,null,2):"Select a record to compare current values.";
       if(reset) {
-        for(const key of ["status","target_date","description"]) if(fields[key]) fields[key].value=row?.[key]||"";
+        for(const key of ["status","target_date","description","status_detail","closed_reason"]) if(fields[key]) fields[key].value=row?.[key]||"";
         for(const node of Object.values(fields)) if(node.type==="checkbox") node.checked=false;
         if(fields.evidence) fields.evidence.value="";
       }
+      if(plan) showStatus();
     }
-    picker.onchange=()=>select(true);select(false);
+    const append=el("button","btn-secondary btn-sm","Keep current description and append my note");
+    append.type="button";
+    const hint=el("p","muted","");
+    append.onclick=()=>{
+      const prior=rows.find(x=>x.record_id===picker.value)?.description||"";
+      const note=fields.description.value.trim();
+      if(!prior || !note || note.startsWith(prior)) {hint.textContent="Enter only your new note in the description first.";return;}
+      const joined=prior+" "+note;
+      if(joined.length>255) {hint.textContent="Combined length is "+joined.length+". Shorten your note. Nothing was trimmed.";return;}
+      fields.description.value=joined;hint.textContent="Combined description · "+joined.length+" / 255";
+    };
+    form.append(append,hint);
+    picker.onchange=()=>{hint.textContent="";select(true);};select(false);
   }
   check("reviewed","I reviewed the evidence, account, product and proposed change").required=true;
   return ()=>form.reportValidity()?{operation:op,...Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.type==="checkbox"?v.checked:v.value]))}:null;
@@ -11439,7 +11541,7 @@ async function guideStep(args) {
     }
     if (r.phase==="record_stage") compareRecord(box,r.detail);
     else if (r.detail) box.append(el("p","section-kicker",r.terminal || ["staged","stage_plan","baseline"].includes(r.phase) ? "Review notes" : "Assistant response · review as data"),el("pre","",r.detail));
-    const label = {record_draft:"Review local change",record_stage:"Stage locally",record_staged:"Prepare fresh lookup",record_preflight:"Send read-only preflight",record_request:"Send change request",record_preview:"Confirm this change",record_lookup:"Send verification lookup",record_verify:"Accept lookup and check ledger",baseline:"Send read-only baseline request",draft:"Preview local command",stage_plan:"Stage locally only",staged:"Paste into assistant without sending",reauth:"Recheck signed-in tabs",evidence:"Send evidence request",request:"Send plan request",preview:"Confirm selected group",lookup:"Send read-only lookup",verify:"Accept lookup and update ledger",connect:"Continue to draft"};
+    const label = {record_assist:"Record finding locally",record_draft:"Review local change",record_stage:"Stage locally",record_staged:"Prepare fresh lookup",record_preflight:"Send read-only preflight",record_request:"Send change request",record_preview:"Confirm this change",record_lookup:"Send verification lookup",record_verify:"Accept lookup and check ledger",baseline:"Send read-only baseline request",draft:"Preview local command",stage_plan:"Stage locally only",staged:"Paste into assistant without sending",reauth:"Recheck signed-in tabs",evidence:"Send evidence request",request:"Send plan request",preview:"Confirm selected group",lookup:"Send read-only lookup",verify:"Accept lookup and update ledger",connect:"Continue to draft"};
     if (["request","baseline","lookup","evidence","preview","stage_plan","record_stage","record_request","record_preflight","record_lookup","record_preview"].includes(r.phase)) box.append(el("p","section-kicker","Exact outgoing text"));
     box.append(el("pre","",r.text));
     box.closest("details").scrollIntoView({block:"nearest"});
@@ -11447,7 +11549,7 @@ async function guideStep(args) {
       if (r.mode!=="rehearsal") box.append(el("p","muted","Refresh the run list to review the updated ledger."));
       return;
     }
-    const decision=r.phase==="draft" ? planEditor(box,r) : r.phase==="record_draft"?recordEditor(box,r):null;
+    const decision=r.phase==="record_assist"?inspectRecord(box,r):r.phase==="draft" ? planEditor(box,r) : r.phase==="record_draft"?recordEditor(box,r):null;
     const nextPulse=el("input","");
     if(r.next_pulse) {
       const holder=el("label","guide-child");
@@ -11514,8 +11616,20 @@ async function guideStep(args) {
 
 function wireGuide() {
   const panel = document.getElementById("guide-panel");
+  document.getElementById("record-ready").onclick=async()=>{
+    const region=document.getElementById("record-checks");
+    region.replaceChildren();
+    try{
+      const status=await apiPost("/api/runs/browser",{action:"readiness"});
+      if(!status.ok) throw new Error();
+      region.append(el("strong","","Startup mode · "+status.mode));
+      const list=el("ul","");
+      for(const [label,passed] of Object.entries(status.checks)) list.append(el("li","",label+" · "+(passed?"Pass":"Check setup")));
+      region.append(list,el("p","muted","Local requirements only. Run a fictional rehearsal to test browser control. Sign-in and service compatibility remain unverified."));
+    } catch { region.append(el("p","error-text","Local check unavailable. Check the browser kit installation and controller.")); }
+  };
   for(const [id,mode] of [["record-demo","rehearsal"],["record-work","evidence"]]) {
-    document.getElementById(id).onclick=()=>guideStep({action:"start",mode,compose:true,operation:document.getElementById("record-operation").value,
+    document.getElementById(id).onclick=()=>guideStep({action:"start",mode,compose:true,drill:mode==="rehearsal" && document.getElementById("record-drill").checked,operation:document.getElementById("record-operation").value,
       start:document.getElementById("guide-start").value,end:document.getElementById("guide-end").value});
   }
   document.getElementById("guide-demo").onclick=()=>guideStep({action:"start",mode:"rehearsal"});
@@ -16290,16 +16404,20 @@ function wireGuide() {
       <details id="guide-panel" class="qa-card">
         <summary><strong>Guided browser review</strong> · Playwright MCP</summary>
         <p class="muted">Rehearse one plan with fictional data in a temporary browser. Each step needs a new approval. Sessions expire after five minutes of inactivity.</p>
+        <button type="button" id="record-ready" class="btn-secondary btn-sm">Check local browser setup</button>
+        <div id="record-checks" role="status"></div>
         <button type="button" id="guide-demo" class="btn-secondary btn-sm">Start fictional rehearsal</button>
         <button type="button" id="guide-compose" class="btn-primary btn-sm">Build a fictional plan from evidence</button>
         <p class="muted">Choose interactions, draft actions and stage one plan locally. Review each browser send separately.</p>
         <label>Record operation
           <select id="record-operation">
-            <option value="plan_update">Update existing Action Plan</option>
+            <option value="plan_update">Update, complete or cancel Action Plan</option>
+            <option value="item_update">Update or complete Action Item</option>
             <option value="barrier">Create adoption barrier</option>
             <option value="resolve">Resolve barrier after production acceptance</option>
           </select>
         </label>
+        <label><input type="checkbox" id="record-drill"> Rehearse an incomplete lookup after saving</label>
         <button type="button" id="record-demo" class="btn-primary btn-sm">Rehearse record change</button>
         <p class="muted">Draft a permanent Customer Pulse after verifying a plan update or new barrier, or from checked work in the sandbox ledger.</p>
         <div id="guide-work" hidden>
