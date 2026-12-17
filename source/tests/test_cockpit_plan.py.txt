@@ -3,6 +3,7 @@
 import json
 import os
 import threading
+from time import perf_counter
 from unittest.mock import Mock
 
 import pytest
@@ -17,8 +18,31 @@ from scripts.browser_workflow import Stop
     os.getenv("CONSOLEIQ_TEST_GUIDED") != "1",
     reason="Opt-in loopback browser and Chromium",
 )
-def test_plan_builder_without_cursor(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reads_only", [True, False], ids=["read-check", "sequence"])
+def test_plan_builder_without_cursor(tmp_path, monkeypatch, reads_only):
     from playwright.sync_api import expect, sync_playwright
+
+    if reads_only:
+        # Exercise a real rendered card through MCP. The two-plan scenario
+        # below retains the simulator's original JSON response.
+        from csconsole_myagent.simulator.csa_mock_server import CSAMockAssistant
+
+        original = CSAMockAssistant._read_only
+
+        def render(self, session, text):
+            reply = original(self, session, text)
+            if not text.startswith("Read-only account baseline for BU "):
+                return reply
+            assert "Account Baseline card" in text
+            data = json.loads(reply)
+            lines = ["Account Baseline"]
+            for key, value in data.items():
+                label = key.replace("_", " ").title()
+                raw = value if isinstance(value, str) else json.dumps(value)
+                lines.append(f"{label}: {raw}")
+            return "\n".join(lines)
+
+        monkeypatch.setattr(CSAMockAssistant, "_read_only", render)
 
     monkeypatch.delenv("CONSOLEIQ_BROWSER_MODE", raising=False)
     monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(tmp_path))
@@ -27,18 +51,68 @@ def test_plan_builder_without_cursor(tmp_path, monkeypatch):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(executable_path=os.getenv("CHROME_PATH"))
+            browser = pw.chromium.launch(executable_path=os.getenv("CHROME_PATH"), chromium_sandbox=True)
             page = browser.new_page()
             errors = []
             page.on("pageerror", errors.append)
             page.set_default_timeout(45000)
-            page.goto(f"http://127.0.0.1:{srv.server_port}/?tab=runs")
-            page.click("#guide-panel summary")
+            page.goto(f"http://127.0.0.1:{srv.server_port}/?tab=draft")
+            page.click("#open-guided-review")
+            expect(page.locator("#guide-compose")).to_be_visible()
+            assert srv._browser_host is None or not srv._browser_host.active
+            if reads_only:
+                page.click("#record-ready")
+                checks = page.locator("#record-checks")
+                expect(checks).to_contain_text("Node executable")
+                expect(checks).to_contain_text("Node version untested")
+                if os.getenv("CHROME_PATH"):
+                    expect(checks).to_contain_text("Work mode ignores CHROME_PATH")
+                    assert os.environ["CHROME_PATH"] not in checks.inner_text()
+                expect(checks).to_contain_text("Optional Snowflake reader")
+                expect(checks).to_contain_text("Browser startup, sign-in and access are unverified")
+                assert srv._browser_host.active is None
+                monkeypatch.setenv("ADOPTIQ_KNOWLEDGE_DIR", str(tmp_path / "missing"))
+                monkeypatch.setenv("CASE_INTEL_KNOWLEDGE_DIR", str(tmp_path))
+                (tmp_path / "corpus.db.enc").write_bytes(b"fictional")
+                page.get_by_text("Local case history and app version", exact=True).click()
+                page.click("#source-status")
+                expect(page.locator("#source-result")).to_contain_text("TACTrack · File detected")
+                assert "Snowflake reader" in page.inner_text("#source-result")
+                assert "AdoptIQ · File not found" in page.inner_text("#source-result")
+                page.click("#history-example")
+                expect(page.locator("#history-result")).to_contain_text("Reports differ")
+                assert page.inner_text("#history-result").count("700000101") == 1
+                assert not srv._browser_host.active
+                page.evaluate("Object.defineProperty(navigator,'clipboard',{value:{writeText:async v=>window.reportCopy=v}})")
+                page.click("#guide-check-demo")
+                for phase in ("connect", "paste_evidence", "evidence", "paste_baseline", "baseline"):
+                    expect(page.locator("#guide-status")).to_contain_text("· " + phase, timeout=45000)
+                    assert page.is_disabled("#guide-approve")
+                    assert "Read only" in page.inner_text("#guide-turn")
+                    page.fill("#guide-name", "BU - ACME ENTERPRISE CORP")
+                    page.click("#guide-approve")
+                expect(page.locator(".guide-report")).to_contain_text("Both replies validated", timeout=45000)
+                assert not srv._browser_host.active
+                assert not page.locator("#guide-approve").count()
+                assert "ACME" not in page.inner_text("#guide-turn")
+                page.get_by_role("button", name="Copy read check report").click()
+                assert page.evaluate("window.reportCopy") == page.inner_text(".guide-report")
+                assert not errors
+                browser.close()
+                return
+            timing = os.getenv("CONSOLEIQ_TEST_QUALIFY") == "1"
+            if timing:
+                import pilot_timing
+            records = []
+            started = perf_counter()
             page.click("#guide-compose")
-            edited = False
+            edited = second = False
+            prior_sources = set()
             for step in [
                 "connect",
+                "paste_evidence",
                 "evidence",
+                "paste_baseline",
                 "baseline",
                 "draft",
                 "stage_plan",
@@ -47,6 +121,19 @@ def test_plan_builder_without_cursor(tmp_path, monkeypatch):
                 "staged",
                 "request",
                 "preview",
+                "send_confirmation",
+                "paste_lookup",
+                "lookup",
+                "verify",
+                "paste_baseline",
+                "baseline",
+                "draft",
+                "stage_plan",
+                "staged",
+                "request",
+                "preview",
+                "send_confirmation",
+                "paste_lookup",
                 "lookup",
                 "verify",
                 "complete",
@@ -58,10 +145,91 @@ def test_plan_builder_without_cursor(tmp_path, monkeypatch):
                 if step == "complete":
                     break
                 name = page.locator("#guide-name")
+                assert name.input_value() == ""
                 name.fill("BU - ACME ENTERPRISE CORP")
                 if step == "draft":
-                    if not edited:
-                        page.locator(".plan-editor input[type=checkbox]").first.check()
+                    if not edited or second:
+                        queue = page.locator(".milestone-queue")
+                        assert "Possible existing plan" in queue.inner_text()
+                        assert page.locator(".plan-editor input:checked").count() == 0
+                        steps = queue.locator(".source-followups li").all_text_contents()
+                        assert len(steps) == (2 if second else 3)
+                        assert any("Agree on a training date" in line and "2 sources" in line for line in steps)
+                        assert all("Owner: Pat Example" in line and "Due: 2026-12-18" in line for line in steps)
+                        assert any("Confirm access" in line for line in steps) is not second
+                        compare = queue.get_by_text("Compare fictional case history")
+                        if not second:
+                            # Hold a successful response until Clear. Await the actual
+                            # click handler before checking that stale data stayed gone.
+                            compare.evaluate("""button => {
+                              const click = button.onclick;
+                              const fetch = window.fetch;
+                              button.onclick = event => {
+                                button.onclick = click;
+                                button.historyRead = click.call(button, event);
+                              };
+                              window.fetch = async (...args) => {
+                                if (args[0] !== "/api/history/milestones") return fetch(...args);
+                                window.fetch = fetch;
+                                const response = await fetch(...args);
+                                const body = await response.clone().json();
+                                if (response.ok && body.ok && body.fictional) {
+                                  await new Promise(resolve => {
+                                    button.releaseRead = resolve;
+                                    button.dataset.readHeld = "true";
+                                  });
+                                }
+                                return response;
+                              };
+                            }""")
+                            compare.click()
+                            expect(compare).to_have_attribute("data-read-held", "true")
+                            queue.get_by_text("Clear history", exact=True).click()
+                            expect(queue).to_contain_text("History cleared")
+                            compare.evaluate("""async button => {
+                              button.releaseRead();
+                              await button.historyRead;
+                              delete button.historyRead;
+                              delete button.releaseRead;
+                              delete button.dataset.readHeld;
+                            }""")
+                            expect(queue).to_contain_text("History cleared")
+                            assert "Access restored" not in queue.text_content()
+                        compare.click()
+                        context = queue.locator(".milestone-context")
+                        expect(context).to_contain_text("AdoptIQ")
+                        assert "over 30 days old" in context.inner_text()
+                        assert not srv._browser_host.active.entries()
+                        if second:
+                            assert "Access restored" not in queue.text_content()
+                            assert "No exact match" in queue.inner_text()
+                            assert "Checked earlier" in queue.inner_text()
+                            assert srv._browser_host.active.review.used == prior_sources
+                            assert not srv._browser_host.active.entries()
+                        else:
+                            first = queue.locator(".prior-cases").first
+                            first.locator("summary").click()
+                            assert "Access restored" in first.inner_text()
+                            assert "Sources differ" in first.inner_text()
+                            queue.get_by_text("Select group").first.click()
+                            subset = page.locator(".selection-history")
+                            assert "Access restored" in subset.text_content()
+                            queue.get_by_text("Select group").last.click()
+                            assert "Access restored" not in subset.text_content()
+                            queue.get_by_text("Select group").first.click()
+                            queue.get_by_text("Add to selection").last.click()
+                            assert (
+                                page.locator(".plan-editor input:checked").count() == 5
+                            )
+                            page.locator(".plan-editor input:checked").first.uncheck()
+                            assert (
+                                page.locator(".plan-editor input:checked").count() == 4
+                            )
+                        queue.get_by_text("Select group").first.click()
+                        assert page.locator(".plan-editor input:checked").count() in (
+                            2,
+                            3,
+                        )
                         page.get_by_label("Reason for setting").fill(
                             "Unrelated milestone"
                         )
@@ -88,15 +256,20 @@ def test_plan_builder_without_cursor(tmp_path, monkeypatch):
                     page.locator(".plan-editor input[type=checkbox]").last.check()
                 if step == "stage_plan":
                     assert not srv._browser_host.active.entries()
+                    assert "Access restored" not in page.locator("#guide-turn").text_content()
                     if not edited:
                         edited = True
                         page.click("#guide-edit")
                         continue
-                    assert "Edited milestone" in page.inner_text("#guide-turn")
+                    if not second:
+                        assert "Edited milestone" in page.inner_text("#guide-turn")
                 if step == "staged":
                     assert "Staged locally" in page.inner_text("#guide-turn")
                     session = srv._browser_host.active
                     assert session.queue[0]["state"] == "staged"
+                    assert (
+                        session.queue[0]["title"] == "Edited milestone"
+                    ) is not second
                     assert not session.tab.probe()["text"]
                 if step == "preview":
                     assert page.is_disabled("#guide-approve")
@@ -104,8 +277,27 @@ def test_plan_builder_without_cursor(tmp_path, monkeypatch):
                     assert boxes.count() == 1
                     for box in boxes.all():
                         box.check()
+                if step == "send_confirmation":
+                    assert srv._browser_host.active.tab.probe()["text"] == "confirm"
+                if timing and step == "verify":
+                    records.append(pilot_timing.capture(srv._browser_host.active))
+                if step == "verify" and second:
+                    assert page.locator("#guide-review-more").count() == 0
+                    active=srv._browser_host.active
+                    assert active.completed[0]["record_id"]!=active.rid
+                if step == "verify" and not second:
+                    prior_sources = set(
+                        srv._browser_host.active.review.approved["plans"][0][
+                            "touch_ids"
+                        ]
+                    )
+                    second = True
+                    page.click("#guide-review-more")
+                    continue
                 page.click("#guide-approve")
             assert "Ledger checked" in page.inner_text("#guide-turn")
+            if timing:
+                pilot_timing.qualify(page, records, perf_counter() - started)
             assert not errors
             browser.close()
     finally:
@@ -174,6 +366,11 @@ def test_reject_wrong_or_incomplete_baseline(ready):
         {"truncated": True},
         {"complete": False},
         {"owned_products": []},
+        {"pulses": [{"account_id": "other"}]},
+        {"barriers": [{"account_name": "Other", "sr_numbers": []}]},
+        {"plans": [{"title": "Demo", "record_id": "fiction", "target_date": "2026-12-18",
+                    "status": "Open", "description": "Check", "sr_numbers": [], "defect_ids": [],
+                    "items": [{"account": "Another customer"}]}]},
         {
             "plans": [
                 {"title": "Plan", "record_id": "example", "target_date": "2026-12-01"}
@@ -256,10 +453,686 @@ def test_read_mode_stages_once_without_invoking_browser(ready, tmp_path):
         args = {"account": s.account, "approval": preview["approval"]}
         result = s.advance(args)
         assert result["terminal"] and result["phase"] == "complete"
-        assert s.queue == [{"id": s.mid, "state": "staged"}]
+        assert s.queue == [{"id": s.mid, "state": "staged", "title": form["plan_name"], "summary": form["description"], "actions": 1, "target_date": form["target_date"]}]
         with pytest.raises(Stop, match="consumed"):
             s.advance(args)
         assert not s.tab.mock_calls
         review.paths[0].write_text("changed")
         with pytest.raises(Stop, match="changed"):
             s.load_plan(s.mid, s.tip())
+
+
+def test_rewording_milestone_cannot_hide_existing_case_in_selected_source(ready):
+    review, form = ready
+    review.base["plans"] = [{"title": "Existing", "status": "Open", "sr_numbers": ["700000001"]}]
+    review.check["touches"][0]["source_ref"] = "SR 700000001"
+    with pytest.raises(cockpit_plan.ReviewError, match="existing plan"):
+        review.preview(form, guided.guard_duplicates)
+
+
+def test_milestones_are_a_partition_without_transitive_joins():
+    rows = [
+        {
+            "date": "2026-12-07",
+            "id": str(i),
+            "source_ref": ref,
+            "title": "Shared subject",
+        }
+        for i, ref in enumerate(
+            [
+                "SR 700000101",
+                "sr: 700000101",
+                "SR 700000101 CSCxx12345",
+                "CSCxx12345",
+                "cscXX12345",
+                "",
+                "",
+                "Order 900000000",
+                "Order 900000000",
+            ]
+        )
+    ]
+    plans = [
+        {"status": "Open", "title": "Old case", "sr_numbers": ["700000101"]},
+        {
+            "status": "Closed - Completed",
+            "title": "Prior fix",
+            "defect_ids": ["CSCxx12345"],
+        },
+    ]
+    groups = cockpit_plan.proposals(rows, plans)
+    assert groups == cockpit_plan.proposals(reversed(rows), plans)
+    assert [g["ids"] for g in groups] == [
+        ["0", "1"],
+        ["2"],
+        ["3", "4"],
+        ["5"],
+        ["6"],
+        ["7"],
+        ["8"],
+    ]
+    assert groups[0]["matches"] == groups[1]["matches"] == ["Old case"]
+    assert "Multiple" in groups[1]["reason"]
+    assert not any(g["matches"] for g in groups[2:])
+
+
+def test_prior_sources_and_title_matches_block_even_edited_draft(ready):
+    review, form = ready
+    review.used = {"T1"}
+    assert [row["id"] for row in review.remaining()] == ["T2"]
+    with pytest.raises(cockpit_plan.ReviewError, match="interaction"):
+        review.preview(form, guided.guard_duplicates)
+    review.used.clear()
+    review.base["plans"].append({"title": " rollout ", "status": "Open"})
+    with pytest.raises(cockpit_plan.ReviewError, match="existing plan"):
+        review.preview(form, guided.guard_duplicates)
+
+
+def test_continue_denied_for_unscoped_partial_or_record_sessions():
+    s = guided.Session("standalone_cockpit")
+    s.demo = False
+    assert not s.can_continue()
+    s.demo = True
+    s.mode = "rehearsal"
+    assert not s.can_continue()
+    s.compose = True
+    s.operation = "pulse"
+    assert not s.can_continue()
+    s.operation = ""
+    s.missing = [1]
+    assert not s.can_continue()
+
+
+def test_continue_approval_cannot_be_used_at_draft_or_replayed(ready):
+    review, _ = ready
+    session = guided.Session("standalone_cockpit")
+    session.review, session.run = review, review.run
+    session.account = review.account
+    session.demo = session.compose = True
+    session.mode = "rehearsal"
+    session.operation = ""
+    session.tab = Mock()
+    with guided.run_controller.lease(session.run, session.owner) as session.key:
+        turn = session.draft_offer()
+        args = {
+            "account": session.account,
+            "approval": turn["approval"],
+            "review_more": True,
+        }
+        with pytest.raises(Stop, match="Continue only"):
+            session.advance(args)
+        with pytest.raises(Stop, match="consumed"):
+            session.advance(args)
+        assert not session.entries()
+        assert not session.tab.mock_calls
+
+
+def test_split_same_case_recommends_update_after_first_plan(ready):
+    review, _ = ready
+    session = guided.Session("standalone_cockpit")
+    session.review = review
+    session.demo = session.compose = True
+    session.mode = "rehearsal"
+    session.operation = ""
+    session.missing = []
+    session.rid = "fictional"
+    session.plan = {
+        "name": "Changed title",
+        "description": "Agreed follow-up",
+        "product": "Example",
+        "target_date": "2026-12-20",
+    }
+    review.approved = {"plans":[{"touch_ids":["T1"]}]}
+    assert session.can_continue()
+    review.check["touches"][0]["source_ref"] = "SR700000101"
+    review.check["touches"][1]["source_ref"] = "SR 700000101"
+    assert not session.can_continue()
+
+
+@pytest.fixture
+def attended(ready, monkeypatch):
+    review, form = ready
+    monkeypatch.setattr(guided.validator, "SANDBOX_ACCOUNT_NAME", review.account)
+    monkeypatch.setattr(guided.validator, "SANDBOX_ACCOUNT_ID", review.aid)
+    monkeypatch.setenv("CONSOLEIQ_BROWSER_MODE", "sandbox")
+    session = guided.Session("standalone_cockpit")
+    session.demo, session.compose = False, True
+    session.mode, session.operation = "evidence", ""
+    session.account, session.aid = review.account, review.aid
+    session.ws, session.we = review.ws, review.we
+    session.missing = []
+    session.review = review
+    review.approved = {"plans": [{"touch_ids": ["T1"]}]}
+    session.rid = "fiction-one"
+    session.plan = {
+        "name": form["plan_name"],
+        "status": "In Progress",
+        "description": form["description"],
+        "product": form["product"],
+        "target_date": form["target_date"],
+    }
+    session.tab = Mock()
+    return session
+
+
+def test_sandbox_sequence_authorization(attended):
+    s = attended
+    assert s.can_continue()
+    for key, value in (
+        ("aid", "foreign"),
+        ("account", "Other"),
+        ("owner", "cursor_agent_hub"),
+        ("mode", "plan"),
+        ("mode", "reconcile"),
+        ("modes", ("evidence",)),
+        ("operation", "pulse"),
+        ("operation", "barrier"),
+        ("missing", [2]),
+        ("compose", False),
+    ):
+        before = getattr(s, key)
+        setattr(s, key, value)
+        assert not s.can_continue()
+        setattr(s, key, before)
+    assert not s.tab.mock_calls
+
+
+def test_sandbox_refresh_checks_all_prior_records(attended):
+    s = attended
+    _, plan = s.checked_plan()
+    previous = {**plan, "title": "Another outcome", "record_id": "fiction-two"}
+    s.completed = [{"record_id": p["record_id"], "plan": p} for p in (previous, plan)]
+    baseline = {**s.review.base, "plans": [previous, plan]}
+    s.validate_refresh(baseline)
+    s.baseline_ids = {"missing-existing-plan"}
+    with pytest.raises(Stop, match="Missing or repeated"):
+        s.validate_refresh(baseline)
+    s.baseline_ids.clear()
+    for key in (
+        "record_id",
+        "title",
+        "product",
+        "status",
+        "target_date",
+        "description",
+    ):
+        with pytest.raises(Stop, match="missing, duplicated or changed"):
+            s.validate_refresh(
+                {**baseline, "plans": [{**previous, key: previous[key] + " "}, plan]}
+            )
+    for change in (
+        {"complete": False},
+        {"truncated": True},
+        {"account": "Other"},
+        {"account_id": "Other"},
+        {"plans": [plan]},
+        {"plans": [previous, plan, plan]},
+    ):
+        with pytest.raises(Stop):
+            s.validate_refresh({**baseline, **change})
+    assert not s.tab.mock_calls
+
+
+@pytest.mark.parametrize(
+    "pause",
+    [
+        False,
+        True,
+        "recover",
+        "partial",
+        "replay",
+        "tamper",
+        "conflict",
+        "second",
+        "second-stage",
+        "second-paste-approval",
+        "second-pasted",
+        "second-request",
+        "second-preview",
+        "second-partial",
+        "second-reused",
+        "second-receipt",
+        "second-stale",
+        "no-confirmation",
+    ],
+)
+def test_sandbox_handoff_keeps_scope_and_stops_before_paste(
+    attended, monkeypatch, tmp_path, ready, pause
+):
+    s = attended
+    kit = guided.kit
+    monkeypatch.setattr(kit, "REAL_HOME", tmp_path)
+    root = tmp_path / "runs"
+    root.mkdir()
+    original = root / "first"
+    original.mkdir()
+    if str(pause).startswith("second"):
+        s.review.check["touches"].append(
+            {"id": "T3", "date": s.we, "title": "Workshop"}
+        )
+        kit.write_json(s.review.paths[1], s.review.check)
+    for path in s.review.paths:
+        kit.write_json_new(original / path.relative_to(tmp_path), kit.load_json(path))
+    kit.write_json(
+        original / "evidence.json",
+        {
+            "customer_evidence_packet": {
+                "account_context": {"account_name": s.account, "account_id": s.aid},
+                "reporting_period": {"start": s.ws, "end": s.we},
+                "coverage": {
+                    "interactions_read": len(s.review.check["touches"]),
+                    "cases_read": 0,
+                    "truncated": False,
+                },
+                "interactions": s.review.check["touches"],
+                "active_cases": [],
+            }
+        },
+    )
+    s.run = original
+    s.review = cockpit_plan.PlanReview(original, s.account, s.aid, s.ws, s.we)
+    s.review.approved = {"plans": [{"touch_ids": ["T1"]}]}
+    s.capture = cockpit_plan.source_digest(s.review.paths[:2])
+    s.temp = tmp_path
+    with s.stack:
+        s.key = s.stack.enter_context(guided.run_controller.lease(original, s.owner))
+        # Build a genuine checked ledger with the offline CLI in a disposable folder.
+        s.demo = True
+        s.text = s.review.preview(ready[1], guided.guard_duplicates)
+        s.mid = s.review.stage(s)
+        s.plan = guided.expected_plan(kit.find_message(original, s.mid))
+        s.rid = "aGte" + "0" * 14
+        s.move("pasted", "--readback", s.private_file(s.text))
+        s.move("sent_unconfirmed")
+        if str(pause).startswith("second"):
+            s.move("confirmed_unlinked", "--note", "Fictional approval")
+            s.move("linked", "--record-id", s.rid)
+            s.move("checked")
+            s.demo = False
+            s.next_draft()
+            baseline = {**ready[0].base, "plans": [s.completed[0]["plan"]]}
+            kit.write_json_new(kit.baseline_path(s.run, s.account), baseline)
+            s.review = cockpit_plan.PlanReview(s.run, s.account, s.aid, s.ws, s.we)
+            s.review.used = {"T1"}
+            s.review.prior = baseline["plans"]
+            s.demo = True
+            s.text = s.review.preview(
+                {
+                    **ready[1],
+                    "include": ["T2"],
+                    "plan_name": "Confirm workshop schedule",
+                },
+                guided.guard_duplicates,
+            )
+            s.mid = s.review.stage(s)
+            s.rid = "aGte" + "1" * 14
+            if pause not in ("second-stage", "second-paste-approval"):
+                s.move("pasted", "--readback", s.private_file(s.text))
+            if pause not in ("second-stage", "second-paste-approval", "second-pasted"):
+                s.move("sent_unconfirmed")
+        if isinstance(pause, str):
+            if pause not in ("no-confirmation", "second-stage", "second-paste-approval", "second-pasted", "second-request"):
+                s.plan = guided.expected_plan(kit.find_message(s.run, s.mid))
+                original_text = s.text
+                s.offer("preview", "confirm", children=s.plan["items"])
+                s.audit()
+                if pause != "second-preview":
+                    s.offer("send_confirmation", "confirm")
+                    s.audit()
+                if pause == "second-receipt":
+                    s.move("confirmed_unlinked", "--note", f"Creation receipt {s.rid} pending independent lookup")
+                s.text = original_text
+            s.stack.close()
+            recover_interrupted(s, monkeypatch, root, pause)
+            return
+        s.move("confirmed_unlinked", "--note", "Fictional approval")
+        s.move("linked", "--record-id", s.rid)
+        if pause:
+            offline_kit = s.kit
+
+            def simulate(*args):
+                s.demo = True
+                try:
+                    return offline_kit(*args)
+                finally:
+                    s.demo = False
+
+            s.kit = simulate
+            s.demo = False
+            s.msg = kit.find_message(original, s.mid)
+            s.proof = "Verified fictional lookup"
+            s.expected = s.tab.probe.return_value = {"text": "", "turns": []}
+            offer = s.offer("verify", "Review the result")
+            turn = s.advance(
+                {
+                    "account": s.account,
+                    "approval": offer["approval"],
+                    "pause_after": True,
+                }
+            )
+            s.tab.probe.assert_called_once()
+            s.tab.reset_mock()
+            assert turn["phase"] == "paused" and turn["terminal"]
+            assert not s.tab.mock_calls
+            s.stack.close()
+            check_restart(s, monkeypatch, root)
+            return
+        s.move("checked")
+        s.demo = False
+        turn = s.next_draft()
+        assert turn["phase"] == "paste_baseline" and not s.tab.mock_calls
+        assert s.run.parent == root and s.run != original and not s.entries()
+        assert s.completed[0]["sources"] == ["T1"]
+        assert s.completed[0]["scope"] == [s.account, s.aid, s.ws, s.we]
+        (original / "evidence.json").write_text("{}")
+        with pytest.raises(Stop, match="Earlier checked plan"):
+            s.advance({"account": s.account, "approval": turn["approval"]})
+        assert not s.tab.mock_calls
+
+
+def check_restart(previous, monkeypatch, root):
+    from contextlib import nullcontext
+    from shutil import copytree
+
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(root.parent))
+    folder = previous.run
+    assert guided.run_views.ledger_view(folder.name, root)["paused"]
+    assert any(r.get("paused") for r in guided.run_views.list_runs(root)["runs"])
+    monkeypatch.setattr(guided.Path, "home", lambda: root.parent)
+    monkeypatch.setattr(
+        guided.browser_transport, "server", lambda *a, **kw: nullcontext(None)
+    )
+    tab = Mock()
+    monkeypatch.setattr(guided, "ControlledTab", lambda *a: tab)
+    args = {
+        "action": "start",
+        "mode": "evidence",
+        "compose": True,
+        "resume": folder.name,
+        "checkpoint": guided.run_views.pause_token(folder),
+    }
+
+    def reject(params):
+        s = guided.Session("standalone_cockpit")
+        with s.stack, pytest.raises(Stop):
+            s.start(params)
+        assert not tab.mock_calls
+
+    reject({**args, "checkpoint": "stale"})
+    reject({**args, "start": previous.ws})
+    reject({**args, "mode": "rehearsal"})
+    reject({**args, "operation": "pulse"})
+    monkeypatch.setenv("CONSOLEIQ_BROWSER_MODE", "read")
+    reject(args)
+    monkeypatch.setenv("CONSOLEIQ_BROWSER_MODE", "sandbox")
+    copytree(folder, root / "copy")
+    reject({**args, "resume": "copy"})
+    for path in (
+        folder / "prior-plans.json",
+        folder / "evidence.json",
+        previous.prior_runs[0] / "reviewed-plan.json",
+    ):
+        saved = path.read_bytes()
+        obj = json.loads(saved)
+        if isinstance(obj, list):
+            obj[0]["tip"] = "old"
+        else:
+            obj["digest"] = "changed"
+        path.write_text(json.dumps(obj))
+        reject(args)
+        path.write_bytes(saved)
+
+    s = guided.Session("standalone_cockpit")
+    with s.stack:
+        turn = s.start(args)
+        assert (
+            turn["phase"] == "connect"
+            and turn["checked"][0]["record_id"] == previous.completed[0]["record_id"]
+        )
+        assert not tab.prepare.called and not tab.dispatch.called
+
+        def approve(turn):
+            return s.advance({"account": s.account, "approval": turn["approval"]})
+
+        paste = approve(turn)
+        assert paste["phase"] == "paste_baseline"
+        assert not tab.prepare.called and not tab.dispatch.called
+        tab.prepare.return_value = tab.probe.return_value = {"text": paste["text"]}
+        read = approve(paste)
+        assert read["phase"] == "baseline" and not tab.dispatch.called
+        base = {
+            **guided.kit.load_json(
+                guided.kit.baseline_path(previous.prior_runs[0], s.account)
+            ),
+            "plans": [p["plan"] for p in s.completed],
+        }
+        tab.dispatch.return_value = {"turns": [(json.dumps(base), [])]}
+
+        def offline(*params):
+            assert params[0] == "baseline"
+            guided.kit.write_json_new(guided.kit.baseline_path(s.run, s.account), base)
+
+        s.kit = offline
+        draft = approve(read)
+        assert draft["phase"] == "draft" and not s.entries()
+        assert [r["id"] for r in draft["model"]["touches"]] == [
+            "T" + str(len(s.completed) + 1)
+        ]
+        assert tab.dispatch.call_count == 1
+        with pytest.raises(Stop, match="consumed"):
+            approve(read)
+    tab.reset_mock()
+    assert not guided.run_views.ledger_view(folder.name, root).get("paused")
+    reject(args)
+
+
+def recover_interrupted(previous, monkeypatch, root, scenario):
+    import time
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(guided.Path, "home", lambda: root.parent)
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(root.parent))
+    monkeypatch.setattr(
+        guided.browser_transport, "server", lambda *a, **kw: nullcontext(None)
+    )
+    tab = Mock()
+    monkeypatch.setattr(guided, "ControlledTab", lambda *a: tab)
+    args = {
+        "action": "start",
+        "mode": "reconcile",
+        "run": previous.run.name,
+        "id": previous.mid,
+        "tip": previous.tip(),
+    }
+    if scenario.startswith("second"):
+        first = previous.prior_runs[0]
+        first_tip = guided.kit.read_ledger(first)[-1]["hash"]
+        assert first_tip == previous.completed[0]["tip"]
+        for owner, modes in (("cursor_agent_hub", None), ("standalone_cockpit", ("reconcile",))):
+            client = guided.Session(owner, modes)
+            with client.stack, pytest.raises(Stop):
+                client.start({**args, "mode": "plan" if scenario == "second-stage" else "reconcile"})
+            assert not tab.mock_calls
+    if scenario in ("second-stage", "second-paste-approval", "second-pasted"):
+        start = {**args, "mode": "plan"}
+        client = guided.Session("standalone_cockpit")
+        if scenario == "second-pasted":
+            for params in (start, args):
+                client = guided.Session("standalone_cockpit")
+                with client.stack, pytest.raises(Stop):
+                    client.start(params)
+            assert not tab.mock_calls
+            return
+        with (
+            guided.run_controller.lease(first, "cli_manual"),
+            client.stack,
+            pytest.raises(guided.kit.KitError, match="CONTROLLER_LOCK_HELD"),
+        ):
+            client.start(start)
+        assert not tab.mock_calls
+        client = guided.Session("standalone_cockpit")
+        with client.stack:
+            turn = client.start(start)
+            assert turn["phase"] == "connect" and client.reopened_stage
+            assert not client.recovering and not client.can_continue()
+            assert client.completed == previous.completed
+            assert previous.completed[0]["record_id"] in client.baseline_ids
+            assert turn["pending_paste"] == previous.text
+            assert not tab.prepare.called and not tab.dispatch.called
+            if scenario == "second-paste-approval":
+                # Only the local ledger CLI runs, with fictional files.
+                offline = client.kit
+
+                def simulated(*params):
+                    client.demo = True
+                    try:
+                        return offline(*params)
+                    finally:
+                        client.demo = False
+
+                client.kit = simulated
+                tab.prepare.return_value = {"text": previous.text}
+                approval = {"account": client.account, "approval": turn["approval"]}
+                request = client.advance(approval)
+                assert request["phase"] == "request"
+                assert request["approval"] != turn["approval"]
+                with pytest.raises(Stop, match="consumed"):
+                    client.advance(approval)
+                tab.prepare.assert_called_once_with("write", previous.text, True)
+                assert not tab.dispatch.called and client.entries()[-1]["to"] == "pasted"
+                assert guided.kit.read_ledger(first)[-1]["hash"] == first_tip
+                return
+            (first / "evidence.json").write_text("{}")
+            with pytest.raises(Stop, match="Earlier checked plan"):
+                client.advance({"account": client.account, "approval": turn["approval"]})
+            assert not tab.prepare.called and not tab.dispatch.called
+            assert client.tip() == args["tip"]
+        return
+    early = guided.Session("standalone_cockpit")
+    with early.stack, pytest.raises(Stop, match="45 seconds"):
+        early.start(args)
+    assert not tab.mock_calls
+    monkeypatch.setattr(guided, "time", Mock(wraps=time, time=lambda: time.time() + 60))
+    s = guided.Session("standalone_cockpit")
+    offline = s.kit
+
+    def simulate(*params):
+        s.demo = True
+        try:
+            return offline(*params)
+        finally:
+            s.demo = False
+
+    s.kit = simulate
+
+    def advance(turn, **opts):
+        return s.advance({"account": s.account, "approval": turn["approval"], **opts})
+
+    with s.stack:
+        if scenario == "tamper":
+            guided.kit.write_json_new(
+                previous.run / "prior-plans.json", [{"run": "other"}]
+            )
+            with pytest.raises(Stop, match="changed"):
+                s.start(args)
+            assert not tab.mock_calls
+            return
+        connect = s.start(args)
+        assert s.recovering
+        assert len(s.completed) == int(scenario.startswith("second"))
+        paste = advance(connect)
+        assert paste["phase"] == "paste_lookup" and not tab.prepare.called
+        tab.prepare.return_value = tab.probe.return_value = {"text": paste["text"]}
+        lookup = advance(paste)
+        assert lookup["phase"] == "lookup" and not tab.dispatch.called
+        assert "Never create" in lookup["text"] and previous.text not in lookup["text"]
+        assert tab.prepare.call_count == 1
+        data = {
+            **s.plan,
+            "id": previous.rid,
+            "account_id": s.aid,
+            "complete": True,
+            "url": "https://internal.example.invalid/records/" + previous.rid,
+            "items": [dict(row, id="F" * 18) for row in s.plan["items"]],
+        }
+        if scenario in ("partial", "second-partial"):
+            data["items"] = []
+        if scenario == "second-reused":
+            data["id"] = previous.completed[0]["record_id"]
+            data["url"] = data["url"].replace(previous.rid, data["id"])
+        if scenario == "second-receipt":
+            assert s.known == previous.rid
+            data["id"] = "aGte" + "2" * 14
+            data["url"] = data["url"].replace(previous.rid, data["id"])
+        if scenario == "conflict":
+            data["account_id"] = "another"
+        tab.dispatch.return_value = {"text": "", "turns": [(json.dumps(data), [])]}
+        if scenario in ("conflict", "second-reused", "second-receipt"):
+            with pytest.raises(Stop):
+                advance(lookup)
+            assert previous.tip() == args["tip"]
+            return
+        if scenario in ("no-confirmation", "second-request", "second-preview"):
+            with pytest.raises(Stop, match="confirmation history"):
+                advance(lookup)
+            assert previous.tip() == args["tip"]
+            return
+        verify = advance(lookup)
+        tab.probe.return_value = tab.dispatch.return_value
+        assert verify["phase"] == "verify" and not verify["can_review_more"]
+        assert verify["can_save_recovery"] is (scenario not in ("partial", "second-partial"))
+        if scenario == "second-stale":
+            (first / "evidence.json").write_text("{}")
+            with pytest.raises(Stop, match="Earlier checked plan"):
+                advance(verify)
+            assert previous.tip() == args["tip"]
+            assert tab.dispatch.call_count == 1
+            return
+        if scenario == "replay":
+            with pytest.raises(Stop):
+                advance(verify, review_more=True)
+            assert previous.tip() == args["tip"]
+            assert not (previous.run / "paused-next.json").exists()
+            return
+        if scenario in ("partial", "second-partial"):
+            result = advance(verify)
+            assert result["phase"] == "partial" and result["terminal"]
+            assert not (previous.run / "paused-next.json").exists()
+            assert previous.entries()[-1]["to"] == "linked"
+            return
+        result = advance(verify, pause_after=True)
+        assert result["phase"] == "paused" and result["terminal"]
+        assert [row["to"] for row in previous.entries() if "to" in row][-3:] == [
+            "unclear",
+            "linked",
+            "checked",
+        ]
+        assert tab.dispatch.call_count == tab.prepare.call_count == 1
+    check_restart(s, monkeypatch, root)
+
+
+def test_week_keeps_independent_outcomes_and_unassigned_sources():
+    def touch(i, channel, title, summary="", **details):
+        return {"id": str(i), "date": f"2026-12-{7+i//2:02d}", "channel": channel,
+                "title": title, "summary": summary, **details}
+
+    rows = [
+        touch(0, "Call", "Voice quality", "SR 700000101"),
+        touch(1, "Email", "Answered firewall question"),
+        touch(2, "Meeting", "Security rollout", next_step="Confirm owners",
+              next_step_owner="Pat", next_step_due="2026-12-15"),
+        touch(3, "Webex", "Thanks"),
+        touch(4, "Call", "Retested audio", source_ref="SR700000101"),
+        touch(5, "Email", "Discussed the SR", "900000000 messages reviewed"),
+        touch(6, "Meeting", "Network review", "SR 700000102 and SR 700000101"),
+        touch(7, "Webex", "Existing rollout", source_ref="SR 700000102"),
+        touch(8, "Email", "Review SR", "900000000 bytes transferred"),
+    ]
+    plans = [{"title": "Network change", "status": "Open", "sr_numbers": ["700000102"]}]
+    groups = cockpit_plan.proposals(reversed(rows), plans)
+    assert [g["ids"] for g in groups] == [
+        ["0", "4"], ["1"], ["2"], ["3"], ["5"], ["6"], ["7"], ["8"]
+    ]
+    assert [g["ids"] for g in groups if g["matches"]] == [["6"], ["7"]]
+    assert not any(g["reason"] == "SR 900000000" for g in groups)
+    assert all("next_step" not in r for r in rows if r["id"] != "2")

@@ -1,0 +1,21 @@
+# Stage 79 · Work Mac readiness
+
+The goal is to prove a single attended read from the correct account without creating a record. Use the private checkout. Public review text cannot run. The Git revision identifies this source candidate. An app version string alone does not establish the revision or which process is running.
+
+## Before opening Circuit
+
+1. Follow the [Cursor setup and validation prompt](CURSOR_MAC_PREFLIGHT.md). Save work and identify the current launcher and controller first. Keep the previous environment intact. Avoid a replacement install or forced takeover.
+2. Run the [fictional first-run exercise](WORK_MACHINE_FIRST_RUN.md) with a disposable app home. Check the standalone cockpit first with Cursor closed. Test Cursor separately after releasing the browser profile. Check the selected Python and Node executables and the locked local Playwright MCP. A checked package or queued update is not proof of a running installation.
+3. With one fictional account and Action Plans selected, review groups, change the selection, then approve one paste and one send separately. Review every proposed child. Verify the lookup before proceeding to the next plan. A disconnect must lead to [inspection and recovery](STAGE_76.md), never an automatic replay.
+4. Rehearse updates, barriers and pulse separately. Check the exact plan ID, production acceptance for resolution and explicit approval of a permanent pulse. Check the separate owner and plan contact in the [manager review](MANAGER_REVIEW.md). Verify which sources supported an [Ask AI answer](ASK_HISTORY.md). Missing data cannot prove that a blocker disappeared.
+
+## Authorized read-only trial
+
+Use the [assistant read check](ASSISTANT_READ_CHECK.md) only when the local prerequisites and local policy permit. The operator completes SSO and Duo. Verify both tabs, selected assistant, account and window. Check every read request before pasting and again before sending. Confirm the difference between the warehouse read date and source refresh time. If coverage is unknown, a page is missing, identity differs or the response is incomplete, stop. Preserve a fixed reason code only.
+
+## Decision boundaries
+
+- Offline checks exercise fictional inputs, local browsers and disposable installation state. They cannot validate Cisco credentials, service response shapes, managed Chrome, private connector access, real warehouse freshness, real corpus decryption or Mac signing.
+- A successful read does not authorize a write. Keep sandbox changes on hold for a separate attended decision. There is no production authorization, release or deployment here.
+- If an update fails, check launcher diagnostics and the actual running version. Preserve drafts, locks, unresolved run folders and the last healthy build. Use the [managed restart guide](MANAGED_RESTART.md) for supported recovery. Stop if identity or integrity cannot be established.
+- Return only revision, host, mode, phase, pass or stop code, missing prerequisite, and whether an operator decision is needed. Never attach raw assistant content, run data, profiles or account identifiers.

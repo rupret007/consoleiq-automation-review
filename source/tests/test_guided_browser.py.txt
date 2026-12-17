@@ -56,7 +56,9 @@ def test_exact_packet_rejects_multiple_blocks_incomplete_and_wrong_id():
         "customer_evidence_packet": {
             "account_context": {"account_name": "Example", "account_id": "mock"},
             "reporting_period": {"start": "2026-12-01", "end": "2026-12-07"},
-            "coverage": {"truncated": False},
+            "interactions": [],
+            "active_cases": [],
+            "coverage": {"truncated": False, "interactions_read": 0, "cases_read": 0},
         }
     }
     args = ("Example", "mock", "2026-12-01", "2026-12-07")
@@ -165,7 +167,7 @@ def test_lost_receipt_uses_fresh_lookup_and_suggests_only_missing_child(monkeypa
     def omit(self, plan, child):
         return (
             ""
-            if child["action"].startswith("Check peak")
+            if child["action"] == missing_action
             else original(self, plan, child)
         )
 
@@ -183,11 +185,20 @@ def test_lost_receipt_uses_fresh_lookup_and_suggests_only_missing_child(monkeypa
 
     with s.stack:
         turn = s.start({"mode": "rehearsal"})
-        for phase in ("connect", "evidence", "request"):
+        for phase in ("connect", "paste_evidence", "evidence", "paste_request", "request"):
             assert turn["phase"] == phase
             turn = advance(turn)
         assert turn["phase"] == "preview"
+        actions = [row["action"] for row in turn["children"]]
+        assert len(set(actions)) == 3
+        missing_action = actions[1]
         dispatch = s.tab.dispatch
+        with monkeypatch.context() as patch:
+            forbidden = Mock(side_effect=AssertionError("Child approval sent immediately"))
+            patch.setattr(s.tab, "dispatch", forbidden)
+            turn = advance(turn)
+            assert turn["phase"] == "send_confirmation"
+            forbidden.assert_not_called()
 
         def disconnect(expected):
             dispatch(expected)
@@ -202,10 +213,97 @@ def test_lost_receipt_uses_fresh_lookup_and_suggests_only_missing_child(monkeypa
         with monkeypatch.context() as patch:
             patch.setattr(guided, "time", Mock(time=lambda: time.time() + 60))
             s.load_plan(s.mid, s.tip())
-        result = advance(advance(s.lookup()))
+        result = advance(advance(advance(s.lookup())))
         assert (
             result["phase"] == "partial"
-            and "Check peak" in result["detail"]
-            and "Obtain customer" not in result["detail"]
+            and missing_action in result["detail"]
+            and all(a not in result["detail"] for a in (actions[0], actions[2]))
         )
         assert guided.kit.state_map(s.entries())[s.mid]["state"] == "linked"
+
+
+def test_plan_queue_scoped_summaries_are_read_only_and_bound_to_ledger(monkeypatch, tmp_path):
+    rows = [
+        {"id": str(i), "account": "Example" if i < 3 else "Other", "text": f"Milestone {i}"}
+        for i in range(4)
+    ]
+    states = {
+        row["id"]: {"kind": "plan", "account": row["account"], "state": "staged",
+                    "exact_sha": guided.kit.sha256_text(row["text"])}
+        for row in rows
+    }
+    monkeypatch.setattr(guided.kit, "all_messages", lambda run: rows)
+    monkeypatch.setattr(guided, "expected_plan", lambda msg: {
+        "name": msg["text"], "description": "Customer follow-up",
+        "target_date": "2026-12-18", "items": ["Review", "Reply"],
+    })
+    before = json.dumps(states)
+    queue = guided.plan_queue(tmp_path, states, "Example")
+    assert [p["title"] for p in queue] == [r["text"] for r in rows[:3]]
+    assert all(p["actions"] == 2 and p["state"] == "staged" for p in queue)
+    assert json.dumps(states) == before and not list(tmp_path.iterdir())
+    rows[1]["text"] = "Changed after staging"
+    with pytest.raises(Stop, match="ledger"):
+        guided.plan_queue(tmp_path, states, "Example")
+    rows.append(rows[0])
+    with pytest.raises(Stop, match="Duplicate"):
+        guided.plan_queue(tmp_path, states, "Example")
+
+
+def test_existing_run_write_scope_separates_customers_families_and_permanent_pulses():
+    plan = {"kind": "plan", "account": "Example"}
+    pulse = {**plan, "kind": "pulse"}
+    guided.require_write_scope({"1": plan, "2": {**plan, "kind": "item_update"}}, "Example")
+    guided.require_write_scope({"1": pulse}, "Example")
+    for second in (pulse, {**plan, "account": "Other"}, {**plan, "kind": "barrier"},
+                   {**plan, "kind": "unexpected"}):
+        with pytest.raises(Stop, match="separate run"):
+            guided.require_write_scope({"1": plan, "2": second}, "Example")
+    with pytest.raises(Stop, match="separate run"):
+        guided.require_write_scope({"1": pulse, "2": pulse}, "Example")
+
+
+def test_evidence_requests_focus_on_the_selected_work():
+    def request(op):
+        return guided.evidence_request("Example", "fake", "2026-12-01", "2026-12-07", op)
+
+    assert "Customer Pulse only" in request("pulse") and "barrier_candidates" not in request("pulse")
+    assert "issues_evaluated" in request("barrier")
+    assert "customer acceptance" in request("resolve")
+    assert "Existing Action Plan" in request("plan_update")
+    assert "Action Item" in request("item_update")
+    assert "group milestones" in request("")
+    assert "source_ref" in request("") and "America/Chicago" in request("")
+
+
+@pytest.mark.parametrize("rows,count", [([], False), ([], 1), (None, 0),
+                                        ([{"account_id": "other"}], 1), ([{"account_name": "Other"}], 1)])
+def test_browser_evidence_rejects_conflicting_rows_and_counts(rows, count):
+    packet = {
+        "account_context": {"account_name": "Example", "account_id": "fiction"},
+        "reporting_period": {"start": "2026-12-01", "end": "2026-12-07"},
+        "coverage": {"interactions_read": count, "cases_read": 0, "truncated": False},
+        "interactions": rows, "active_cases": [],
+    }
+    reply = "```json\n" + json.dumps({"customer_evidence_packet": packet}) + "\n```"
+    with pytest.raises(Stop):
+        guided.exact_packet(reply, "Example", "fiction", "2026-12-01", "2026-12-07")
+
+
+@pytest.mark.parametrize("preflight", [True, False])
+def test_browser_sandbox_failure_is_actionable_and_private(monkeypatch, preflight):
+    from contextlib import nullcontext
+
+    def fail(*args, **kwargs):
+        raise ValueError("browser_tabs Chromium sandboxing failed! /private/raw-logs")
+
+    monkeypatch.setattr(guided.browser_transport, "server", lambda *a, **k: nullcontext(fail))
+    host = guided.Host("standalone_cockpit")
+    request = {"action": "start", "mode": "rehearsal"}
+    request["preflight" if preflight else "compose"] = True
+    result = host.handle(request)
+    assert result["terminal"] and not result["ok"] and host.active is None
+    assert "Keep browser isolation enabled" in result["message"]
+    assert "raw-logs" not in json.dumps(result)
+    if preflight:
+        assert "BROWSER_SANDBOX" in result["report"]

@@ -1,0 +1,95 @@
+# Stage 6 · Internal manager review
+
+## Goal prompt
+
+Give a manager one screen to decide which customer needs help, why and who owns the next step. Build an optional report on the current authorized book or one selected account. Preserve the original Executive Brief. Reuse AdoptIQ’s short decision page and detailed appendix and TACTrack’s single source for displayed and exported facts. Do not expand account access or infer team membership. Keep approvals and customer exports separate. Test with fictional portfolios and publish only to private main.
+
+## Implementation plan
+
+1. Verify account ownership on every nested source. Reject ambiguous accounts and conflicting record identities. Keep duplicates from inflating counts. Separate unavailable and truncated data from a measured zero.
+2. Prioritize observed severity, adoption blockers, pulse and overdue next actions. Label last-seen case status and age at the source date. Distinguish limited case coverage from stale customer sentiment. Retain owners, references, impact and next steps in an appendix.
+3. Compare only an explicitly selected local baseline from seven days earlier with the same cohort and operator. Compare like-for-like observations. Never claim a missing record was resolved.
+4. Present a short internal decision page and an expandable account register. Build Word, Excel and PowerPoint from the same snapshot. Check the displayed fingerprint again on export and invalidate pending downloads on scope changes.
+5. Reopen each file, compare figures and references, test partial sources, stale periods, hostile spreadsheet cells and customer separation. Exercise the standalone app in Chromium and test independently on independent Linux host. Preserve the existing report path for rollback.
+
+## Run the review
+
+1. Load My CSConsole or Try Sample. Go to **Executive Brief → Management Brief → Internal manager review**. The existing brief, presentation builder and customer exports remain separate.
+2. Confirm the displayed scope. Choose one account in the main selector or use **Choose accounts from this book** for a subset. The report only summarizes records already loaded in this local cockpit. It has no team directory access and grants no new permissions. A direct report’s portfolio must already be authorized and available before it can be included. The current book takes precedence over any separate draft.
+3. Click **Build internal review**. Start with the first three accounts. Expand **Account evidence** to see the remaining decisions, actions, due dates, stated owners, barrier impact, pulse, case observations and source references. Check the coverage row for each account. Unknown ownership requires follow-up.
+4. Choose Word for the short decision summary and account appendix, Excel for filterable decisions and evidence, or PowerPoint for the review meeting. For a source checkout install the optional Office dependencies with `uv sync --extra exports` in the approved project environment. The browser summary works without these extras. Match the snapshot ID on each file. Changes to the report require rebuilding before export.
+5. **Save baseline for next week** downloads a local internal JSON file. Keep it in approved storage. It contains hashed scope and record references, counts, pulse labels and the local date. It is neither encrypted nor signed. The checksum detects accidental changes. Use only a trusted original file. No automatic upload or saved history is enabled.
+6. Seven local calendar days later, use the same operator and selection method. Choose that file and rebuild. A changed roster, known owner ID, account key, sample mode, operator, date or checksum prevents comparison. If a customer moved, review both books separately. **Reset comparison** starts a current-only report. A work comparison requires a signed-in identity.
+
+## How to interpret the numbers
+
+- Plans and barriers follow the existing lifecycle filters. Missing status remains visible. An overdue action requires an active plan, a next action and a due date before the report day. Missing or truncated collections cannot prove zero. Counts with a plus sign are lower bounds. Record IDs or URLs and SR numbers identify duplicates. Conflicting rows block the review. Items without stable references remain separate.
+- Choose **Customer pulse** in Ask this report. Compare the report day with the source date. [Historical only](STAGE_50.md) means explicitly stale or over 90 days old. Unverified identifies missing, unrecognized or conflicting ratings, missing or conflicting dates and dates after the report day. A display tone alone supplies no rating. Read the operator comment and confirm current sentiment separately. The report never assigns a new pulse.
+- [Date validation](STAGE_52.md) preserves the calendar day written at the source. A range, trailing text or impossible time cannot supply a precise date. Correct the original record and reload the book.
+- Check the [snapshot date](STAGE_51.md) on each case or shared defect. Historical only means the snapshot was over seven days old. A future snapshot cannot establish case age. If a case opened after the snapshot, verify that SR separately. Its reference stays visible for investigation.
+- Age uses the TAC source date. More than seven calendar days old triggers a local warning. Closed-only data and partial previews cannot establish the current backlog. The loaded CSOne preview can contain only eight cases. A shared defect is a lead across distinct visible cases, not proof of a common cause. A barrier in both snapshots requires the same record reference. Never infer resolution from absence.
+- One review question per account prioritizes observed S1 impact, severe barriers, then S2 or adverse pulse, repeated defect references and other follow-up. Check current impact before escalating. A weekly change compares two observations of the loaded book, not a count of work performed during that week. Refresh at source first. The report cannot verify warehouse sync time or infer a manager’s full organization.
+
+## Verification and fallback
+
+Run tests/test_manager_review.py with pytest and the exports extra. Set CONSOLEIQ_TEST_GUIDED=1 with Playwright and CHROME_PATH for the local browser drill. Reopen the three Office files and compare every headline value. Use the existing Management Brief if internal review is unavailable. No CRM, history snapshot or ledger rollback is needed. Treat all downloads as internal.
+
+## Reading weekly comparison gaps
+
+An account qualifies if it has at least one shared complete activity measure or two current pulse ratings. An account can show a real change and still have gaps in another measure. Read **Comparison gaps** for the affected week. If both weeks lack comparable measures, the summary says **No comparable metrics**. A drop in stale pulses measures freshness alone. Only current ratings can show a color transition. The same evidence appears in the internal Word, Excel and PowerPoint outputs. See the [source comparison](REUSE_REVIEW.md).
+
+## Stage 15 · Which commitment changed?
+
+Build the same weekly review and expand the account evidence. The summary highlights counts. The evidence names the plan and shows its owner and reference when supplied. Current plan rows retain the description, action, date, status and last modification when available. Check these details with the service manager before drawing conclusions about customer impact.
+
+| Finding | Interpretation |
+| --- | --- |
+| Due date changed | The same plan and next action showed two different due dates. Review the old and new dates with the owner. This compares next-action dates only. |
+| Became overdue | The due date stayed fixed and the review date passed it. The work was still visible. |
+| Action changed | The action text or supplied item identifier changed. A direct date comparison would be unreliable. |
+| Newly visible | The prior open list did not contain this reference. It could be previously existing work. |
+| Outcome unknown | A prior reference disappeared from the loaded list. Check the record before counting an outcome. |
+| Reported outcome | A matching source row explicitly shows completion or cancellation. An open-only source may never provide this evidence. |
+| Date coverage | One date is missing. Verify it at source. |
+
+Comparison requires complete plan lists, stable plan references and matching titles. Either an ID or the stored record link identifies a plan. If no child ID is supplied, the same normalized next-action text under that plan is the available evidence. Identically worded replacements with the same identifiers cannot be distinguished. A renamed plan, changed identifier or missing reference can restrict the comparison. Underlying plan totals and other supported comparisons remain available. No deadlines, statuses or customer records are written.
+
+New internal baselines add next-action dates and scoped SHA-256 fingerprints of the plan reference, title and action. They contain no raw plan titles, action text, URLs or owner names. Treat them as sensitive. Hashes of predictable values may be guessed. Old baselines retain the aggregate comparison and show missing plan history until a new baseline is used. To respect the 1 MB upload limit, a large book drops all individual date history together. If the summary still exceeds the limit, choose fewer accounts to enable saving.
+
+The fictional regression suite exercises a real standalone Chromium baseline upload, a stored CSConsole link, parity across Word, Excel and PowerPoint, legacy files, partial refreshes, similar names, missing dates, ID reuse with a changed title, cancellation and an urgent case that keeps priority over a revised date.
+
+## Inspect a shared defect or TAC case
+
+Build the review. Under **Ask this report**, choose one **Question account**, then select **Shared defects** or enter a CSC ID such as **CSCxx12345**. This view includes only codes with multiple distinct SRs in the supplied TAC rows. A shared code alone cannot establish cause or recurring impact.
+
+Select **Show SR** beside a shared reference. The first six SRs have buttons. For others, type one listed nine-digit number into **Ask this report**. **View evidence** focuses the corresponding row even when several cases share the same title. After **Show SR**, select [Back to findings](STAGE_49.md) to restore the original question, page and keyboard focus on that exact shortcut. If the same SR appears under several defects, focus returns to the defect you chose. Typing an SR independently starts a new lookup. Editing, clearing, switching accounts or rebuilding ends the return path. Check date and coverage warnings before acting.
+
+[Exact report lookups](STAGE_47.md) stay in the selected report. They never open a case, fetch fresh data or transfer identifiers to the separate case-history review. For mentions in historical case text, open and authorize that review independently.
+
+## Stage 17 · Ask this report
+
+Build the internal review and choose one account under **Ask this report**. Start with **Coverage** to see what might be missing. Choose **What’s overdue?** and select **View evidence** to open the matching row and check the owner and next date. **What changed?** needs a saved comparison. **What blocks adoption?**, **Customer pulse** and **TAC cases** show what the report records for this account.
+
+The browser matches supported phrases locally. Use the suggested questions if a typed question is unsupported. Answers show up to six matching rows per page plus coverage warnings. Use **Next findings** or **Previous findings** to move through the same question. The range counts matching rows, not unique titles. Warnings can repeat across pages. An empty result cannot establish that there are no issues. If the report changes, rebuild the review and ask again.
+
+Only the current answer is shown. Switching accounts or refreshing clears it. Questions make no network requests and do not change CRM records, drafts or exported documents.
+
+## Stage 22 · Before the next customer meeting
+
+1. In the internal review, expand **Observed next actions**. The list covers the selected book and sorts by date, then account. A high-impact incident keeps its priority even when this list contains several deadlines.
+2. Under **Ask this report**, choose one account and **What’s due soon?**. Open **View evidence** to verify the action, plan, source and owner. Each page of six matches and any coverage warnings stay bound to this account. Use [Next findings](STAGE_48.md) to see later matches. Check the source reference when two actions share a title.
+3. In Word and PowerPoint, use **Upcoming actions**. In Excel, filter **Upcoming** by account or due date and check **Review** for coverage.
+
+The report day is the local calendar date of the build. A report dated December 15 shows December 15 separately and December 16–22 together. Source date labels keep the supplied calendar day. December 14 is overdue. December 23 is outside this view. The operational queue retains its configurable horizon.
+
+The report can see only the supplied next action per active plan. It excludes completed and cancelled plans. A missing action, missing date, unknown status or truncated plan list limits the counts. Observed dates can remain visible when status needs confirmation. Review the underlying record before relying on it. A missing deadline never means the work was completed.
+
+An explicit next-action owner appears alongside any different plan contact. The standard stored-plan projection currently supplies neither name. In that case the action owner is **Unconfirmed**. A weekly date change can appear alongside a current deadline. No new owner or action text is saved in the baseline.
+
+### Pasting a report question
+
+Use a single line of up to 120 characters. Spaces count and some symbols count twice. The editor keeps an invalid draft for correction and clears the previous answer. Shorten it before asking again, or select **Clear answer**. See the [input checks](STAGE_34.md).
+
+## Who owns the action?
+
+For an open plan with a next action, read **Owner** as the current action assignment. A different plan contact appears in parentheses. “Unconfirmed (plan contact: Alex)” means the evidence does not name an action owner. Ask Alex who owns it before assigning responsibility. A moved or overdue date does not establish who held the assignment previously. The weekly checkpoint contains no owner history.

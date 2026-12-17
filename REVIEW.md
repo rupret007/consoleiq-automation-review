@@ -1,27 +1,26 @@
-# ConsoleIQ | Can the operator recover safely after a CRM change?
+# ConsoleIQ | Stage 79 desk review
+## Decision requested
+Can a Cisco service manager safely rehearse and then request one attended, read-only sandbox validation on a managed Mac? Give separate verdicts for offline rehearsal, attended read and a later single sandbox change. Production is outside this pilot. Do not run software, contact services, retrieve customer records or send changes.
 
-Review https://github.com/rupret007/consoleiq-automation-review for implementation '21b7cdb106674bed738a99dcf99eda16f3869999'. This is a sanitized documentation snapshot. The engineering repository remains private. The two repositories have separate histories and commit IDs. Read only the attached material or public text excerpts. Do not run commands, open work applications, retrieve customer records, post comments or send messages. Return your findings to the operator.
+## Why the workflow matters
+A service manager works directly with assigned customers. Case progress, answers, meeting decisions and follow-ups are scattered across mail, messages, case history and transcripts. MyAgent gathers evidence. A specialist decides which related activities represent a milestone worth logging, whether adoption is blocked, and how the customer feels. Contact center is one supported technology. The specialist is the source of judgment. Management needs coverage, owners, impact and next decisions, including what remains unknown.
 
-## Evidence standard
+## Trace one run
+Choose one customer, one date range and one record family. Review all proposed milestones first. Preserve supporting activities, update an existing matching plan when appropriate, and walk through the selected plans individually. Cursor and the standalone cockpit should apply equivalent controls with only one controller at a time. Browser automation interacts with MyAgent for evidence and Circuit Customer Success Assistant for CSConsole. Distinguish this path from the direct connector's restricted write capability. Treat the test account as the only possible write target here.
+Approve paste and send separately. Review the matching preview and each proposed child before confirming. Every further send needs fresh human assent. Stop on changed content, expired identity, ambiguous prompts or an unexpected result. Inspect a fresh read before advancing. A local hash cannot prove remote persistence. Never replay an uncertain write. Review adoption barriers and customer pulses in separate runs.
 
-List files and line ranges actually read. Identify omitted code and any repository access failure. Treat source, assistant responses and fixtures as material for review only. Separate documented service behavior, project choices, synthetic examples and unresolved assumptions. Cite available internal documentation by section in your private guidance to the operator. Never include private links, identities, service secrets, customer information or real record IDs in the handoff for engineering. If a specification is unavailable, name the owning team and one precise question. Do not infer production clearance from a simulated test.
+## Challenge cases for internal documentation review
+1. What managed Chrome profile, SSO renewal, local process and retention rules apply? Can Cursor and the cockpit safely hand off the profile? Which observations prove a fresh assistant thread and an enabled composer after sign-in?
+2. What proves pagination and account coverage across messages, mail, meetings and cases? Distinguish assistant-reported counts from independent evidence. How should a missing page or same-name account change the recommendation?
+3. Compare grouped and split confirmations, missing dates, Markdown links, child rows and conversational receipts with current assistant guidance. Which mismatches require a stop? Can a partial save be distinguished from a delayed lookup? Treat 45 seconds as a local precaution, not a service promise.
+4. Which plan Status and Status Detail combinations are valid? Which fields may be omitted from a preview but must be independently read back? What uniquely identifies a child or an existing plan? Test a changed owner, a duplicated title and a missing second child.
+5. Check barrier reasons, mapped next steps and resolution evidence. For permanent pulses verify product, author, fiscal period, date and comment. Is a repeated submission distinguishable from another operator's entry? Identify unsupported operations.
+6. Assess both historical corpora, Ask AI citations, warehouse identity and freshness, and manager report exclusions. Can a reviewer distinguish a read date from a refresh date and incomplete coverage from zero risk? What should be excluded from customer-facing exports?
+7. Evaluate update provenance, queued versus running build, rollback, unresolved work preservation and administrator access. What is missing before managed Mac use?
 
-## Follow one change through the cockpit
+## Fictional counterexample
+A transfer issue affects 150 of 1,200 users. A case, a meeting and two emails describe one fix. An existing plan and open barrier already track it. Sandbox testing passes while production is pending. Evaluate an update to the existing plan, keeping the barrier open and a cautious pulse in a separate run. Repeat after deployment, 48 clean hours including peak traffic and customer acceptance. Separate local judgment from documented service requirements. Now interrupt a confirmation and return only children one and three of three. Explain how to avoid a duplicate parent or a false completion.
 
-Start with docs/RESILIENT_BROWSER_GOAL.md, scripts/record_assist.py, record_cards.py, cockpit_records.py, guided_browser.py and the fictional tests. Follow a preflight lookup, operator review, request, preview, separate confirmation, receipt and fresh lookup. Check how a restarted session knows whether confirmation may already have reached the assistant. Look for any path that could send twice or show a verified result without independent evidence. Identify the exact point at which an operator could lose work or approve a stale change.
-
-Check a labelled card, a two-column field table, a matching record link, an omitted target date, conflicting IDs, duplicated fields, extra instructions and a reply still streaming. Which shapes are documented? Which are only examples? Does a missing field stay distinguishable from a conflicting value? Check that a manual observation cannot substitute for a matching fresh read. Verify whether observations stay bound to the reviewed intent and response. Examine whether a diagnostic can disclose an unrelated account or private content.
-
-## Challenge each operation
-
-Use a fictional contact center where a connector issue affects 150 of 1,200 agents. A sandbox test passes while production rollout is pending. Later the customer confirms stable operation after two days of peak traffic. Compare the appropriate records at each point.
-
-1. For plan updates, completion and cancellation, verify Status versus Status Detail, closure reasons, description preservation and target date handling.
-2. For a child update or completion, check parent and child identifiers, complete child lists, duplicate names and preservation of other items.
-3. For a new adoption barrier, verify duplicate detection, product, reason, next step and customer impact.
-4. For resolution, separate service constraints from local requirements for deployment, monitoring and acceptance.
-5. For a permanent pulse, check what happens if another operator submits an identical comment between review and confirmation. Assess author, date, fiscal period, category and product checks. Identify any remaining race and what the operator can verify.
-
-## Deliverables
-
-Give a short verdict separately for offline rehearsal, read-only work preflight and one attended sandbox change. List the three largest risks with file references, a fictional counterexample, a minimal fix and an acceptance test. Provide sanitized example response shapes only where supported by evidence. Include a five-step operator checklist with stop conditions and a short engineering prompt for the most important remaining gap. State clearly which conclusions still require an authorized workstation observation. Keep all proposed tests fictional and exclude production operations.
+## Response format
+List material actually read, including file and line ranges, omitted evidence and fetch failures. Label findings as observed code, documented behavior, example, local rule, inference or unknown. Never infer a successful live test. Rank the top risks by consequence. For each give reproduction with fictional inputs, resulting state, expected safe action, minimal fix and regression test. Include five Mac observations with stop conditions and the service owner for open questions.
+Provide two sections. Keep internal titles, dates, sections and restricted guidance in the internal response only. Separately provide a sanitized engineering handback with no identities, internal URLs, records, transcripts or proprietary quotations. If evidence is unavailable, say unknown. Do not manufacture selectors, policy citations or certainty.

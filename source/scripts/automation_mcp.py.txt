@@ -30,7 +30,7 @@ def serve():
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["modes", "queue", "start", "approve", "cancel"],
+                    "enum": ["modes", "readiness", "queue", "start", "approve", "cancel"],
                 },
                 "mode": {
                     "type": "string",

@@ -1,0 +1,18 @@
+# Reviewing a week of customer activity
+
+**Goal** — Let a service manager review one customer's week across technologies. Preserve every source, highlight conflicting assignments and keep the decision to create a milestone with the operator.
+
+## What to look for
+
+In guided Action Plans review, read the reported next steps under each suggested milestone. Repeated identical wording, owner and due date appear once with a source count. Different dates, owners or wording remain separate. An unstated owner or date needs review. No step is inferred from an open case, a polite response or the absence of a case number.
+
+- Compare each suggestion with the source checkboxes. If an answer helped the customer move forward, retain it even when it has no case. Leave routine thanks unselected and explain what you set aside.
+- Use **Select group** and **Add to selection** to combine related work. Uncheck unrelated sources before drafting. Review the resulting plan and its individual items. A reported next step does not authorize a change.
+- Inspect possible existing work separately. A shared case can span multiple outcomes. Similar wording, product or owner alone cannot justify grouping. A case label in one field cannot turn a number from another field into a grouping key. A weak number can still trigger a conservative duplicate warning.
+- Finish checking one plan before continuing. The next draft excludes sources already used. Keep a separate run for barriers or pulse.
+
+## Offline checks
+
+The fictional week in tests/test_cockpit_plan.py has nine activities. Two voice calls share one explicit case, a security question and a dated meeting stand alone, a thank-you stays available for review, and two unrelated metrics stay separate. A meeting naming two cases cannot join the cases together. It and a separate rollout message both point to existing work. This yields eight review groups, not eight records.
+
+The Chromium rehearsal compares repeated commitments on the first and second drafts, checks that nothing starts selected and exercises the existing approvals. Real source completeness and the service manager's interpretation remain work-machine checks.

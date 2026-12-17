@@ -1,0 +1,1660 @@
+"""Fictional retrieval labels and a frozen Stage 22 comparator. No real corpus."""
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from csconsole_myagent.history_chat import HISTORY_CHAT
+
+
+def case(number, problem, *, day=1, impact="", resolution=""):
+    return {
+        "sr": str(700000000 + number),
+        "observations": [
+            {
+                "source": "AdoptIQ",
+                "date": f"2026-01-{day:02}",
+                "reference": f"A{number}",
+                "problem": problem,
+                "impact": impact,
+                "resolution": resolution,
+            }
+        ],
+    }
+
+
+def corpus():
+    cases = [
+        case(1, "Portal sign-in timed out", impact="Training delayed"),
+        case(2, "Email delivery failure", resolution="Queue restored"),
+        case(3, "Wireless access point restart"),
+        case(4, "Voice calls dropped after transfer"),
+        case(5, "Café onboarding", impact="Delayed setup"),
+        case(6, "Catalog assignment pending"),
+        case(7, "Client timestamp issue"),
+        case(8, "No VPN timeout observed"),
+        case(9, "Remote login blocked"),
+        case(10, "Certificate renewal", resolution="Renewed certificate"),
+        case(11, "DNS server error"),
+        case(12, "Two-factor authentication"),
+        case(13, "Permission denied"),
+        case(14, "Branch sign in", day=6),
+        case(15, "Branch login", day=3),
+        case(16, "Branch login", day=5),
+        case(17, "Access status"),
+        case(18, "Single sign-on failure"),
+        case(19, "Policy update"),
+        case(20, "Cloud backup queue stalled"),
+    ]
+    # One SR, two different observations. The second is newer but unrelated.
+    cases[8]["observations"].append(
+        dict(case(90, "Gateway timeout", day=21)["observations"][0], source="TACTrack")
+    )
+    cases[14]["observations"].append(
+        dict(
+            case(91, "Unrelated follow-up", day=25)["observations"][0],
+            source="TACTrack",
+        )
+    )
+    # Newer lookalikes should not crowd out the only exact match.
+    cases.extend(case(30 + i, "Cloud backups queued", day=10 + i) for i in range(7))
+    return cases
+
+
+LABELS = {
+    "portal sign in": [1],
+    "training delayed": [1],
+    "queue restored": [2],
+    "email delivery": [2],
+    "wireless restart": [3],
+    "voice transfer": [4],
+    "café onboarding": [5],
+    "vpn timeout": [8],
+    "certificate renewal": [10],
+    "dns server": [11],
+    "permission denied": [13],
+    "access status": [17],
+    "policy update": [19],
+    "cloud backup queue": [20],
+    "portal login timeout": [1],
+    "portal log-in timeouts": [1],
+    "e-mail failure": [2],
+    "voice call dropped": [4],
+    "cafe\u0301 setup": [5],
+    "remote sign in": [9],
+    "dns errors": [11],
+    "two factor authentication": [12],
+    "branch login": [16, 15, 14],
+    "single sign on": [18],
+    "branch sign-in": [14, 16, 15],
+    "remote timeout": [],
+    "gateway login": [],
+    "log": [],
+    "time": [],
+    "statu": [],
+    "assign": [],
+    "portal certificate": [],
+    "other customers": [],
+    "password expired": [],
+    "access points denied": [],
+    "outsider marker": [],
+    "cloud restored": [],
+    "sign in catalog": [],
+    "co-op": [],
+    "sync": [],
+}
+
+
+def run_js(body, payload):
+    if not shutil.which("node"):
+        pytest.skip("Node required for history benchmark")
+    proc = subprocess.run(
+        [
+            "node",
+            "-e",
+            HISTORY_CHAT
+            + "\nconst data=JSON.parse(require('fs').readFileSync(0,'utf8'));\n"
+            + body,
+        ],
+        input=json.dumps(payload),
+        text=True,
+        check=True,
+        capture_output=True,
+        timeout=20,
+    )
+    return json.loads(proc.stdout)
+
+
+def benchmark():
+    result = run_js(
+        """
+const {cases,queries}=data;
+function baseline(q){
+  const words=q.split(/\\s+/);
+  const newest=r=>r.observations.reduce((d,o)=>d>o.date?d:o.date,"");
+  return cases.filter(r=>r.observations.some(o=>{
+    const text=[o.problem,o.impact,o.resolution].join(" ").toLowerCase();
+    return words.every(w=>text.includes(w));
+  })).sort((a,b)=>newest(b).localeCompare(newest(a))).slice(0,6).map(r=>r.sr);
+}
+const lookup=q=>historyAnswer({cases},"find "+q,"").choices.map(c=>c.slice(3));
+console.log(JSON.stringify(queries.map(q=>[baseline(q),lookup(q)])));
+""",
+        {"cases": corpus(), "queries": list(LABELS)},
+    )
+    stats = []
+    for idx in (0, 1):
+        hits = extra = negative = 0
+        for (_, expected), pair in zip(LABELS.items(), result, strict=True):
+            actual = {int(sr) - 700000000 for sr in pair[idx]}
+            hits += len(actual.intersection(expected))
+            extra += len(actual.difference(expected))
+            negative += int(not expected and bool(actual))
+        stats.append((hits, extra, negative))
+    return result, stats
+
+
+def test_top_six_quality():
+    results, stats = benchmark()
+    print(
+        "hits, extra SRs, negative queries with hits",
+        stats,
+        "labels",
+        sum(map(len, LABELS.values())),
+    )
+    for (query, expected), (_, current) in zip(LABELS.items(), results, strict=True):
+        assert current == [str(700000000 + i) for i in expected], query
+    assert stats[1][0] > stats[0][0] and stats[1][1:] == (0, 0)
+
+
+def test_independent_mixed_sources_and_query_boundaries():
+    row = case(67, "VPN sign‑in time-out", day=5)
+    row["observations"].append(
+        dict(
+            case(68, "No VPN login timeout", day=2)["observations"][0],
+            source="TACTrack",
+        )
+    )
+    row["review_differences"] = True
+    reports = [
+        {
+            "account": "Sample North",
+            "cases": [
+                row,
+                case(71, "Sign. In progress"),
+                case(72, "C++"),
+                case(73, "resign in October"),
+            ],
+            "stale": ["TACTrack"],
+        },
+        {"account": "Sample North East", "cases": [case(99, "Outside marker login")]},
+    ]
+    data = run_js(
+        """
+const ask=(q,i=0,focus="")=>historyAnswer(data[i],q,focus);
+const mixed=ask("find VPN login timeout");
+const indirect=ask("find VPN log in timed out");
+console.log(JSON.stringify([mixed,indirect,ask("What changed?",0,indirect.next),
+  ask("What changed?",0,mixed.next),ask("find login"),ask("find C++"),
+  ask("find C#"),ask("find outside marker"),ask("find VPN login",1),
+  ask("SR 700000067",1),ask("find ---"),ask("find login 42"),ask("find login",1)]));
+""",
+        reports,
+    )
+    (
+        exact,
+        alt,
+        unbound,
+        compare,
+        only,
+        cpp,
+        cs,
+        foreign,
+        reverse,
+        sr,
+        punctuation,
+        numeric,
+        other,
+    ) = data
+    assert exact["next"] == "700000067"
+    assert "Direct match · TACTrack [A68]" in exact["citations"][0]
+    assert "Stale source" in exact["citations"][0] and "No VPN" in exact["citations"][0]
+    assert "Other evidence · AdoptIQ" in exact["citations"][0]
+    assert not alt["next"] and "Related wording" in alt["text"]
+    assert "Choose an SR" in unbound["text"]
+    assert "Sources differ" in compare["text"] and len(compare["citations"]) == 2
+    assert only["choices"] == ["SR 700000067"] and cpp["next"] == "700000072"
+    assert other["next"] == "700000099"
+    for missing in [cs, foreign, reverse, sr, punctuation, numeric]:
+        assert not missing["citations"] and not missing["next"]
+
+
+def test_bounded_results_and_deterministic_ties():
+    sample = case(1, "Service portal sign in timed out", impact="Training delayed")
+    result = run_js(
+        """
+const cases=Array.from({length:1000},(_,i)=>({...data,sr:String(700001000+i)}));
+const times=[];
+let answer;
+for(let i=0;i<11;i++){
+  const start=performance.now();
+  answer=historyAnswer({cases},"find portal login timeout","");
+  times.push(performance.now()-start);
+  cases.reverse();
+}
+const reversed=historyAnswer({cases},"find portal login timeout","");
+console.log(JSON.stringify([answer,reversed,times.sort((a,b)=>a-b)[5]]));
+""",
+        sample,
+    )
+    first, reverse, median = result
+    assert first == reverse and len(first["citations"]) == 6
+    assert first["choices"] == [f"SR {700001000 + i}" for i in range(6)]
+    assert "1000 distinct cases" in first["text"] and not first["next"]
+    print("1000 short observations, median ms", round(median, 2))
+
+
+def test_retry_chips_are_questions_only():
+    result = run_js(
+        """
+const ask=q=>historyAnswer({cases:data},q,"700000008");
+console.log(JSON.stringify(["find remote timeout", "find vpn missing marker", "find outside marker",
+  "find access portal setup dns nowhere", "find earlier unavailable", "find login timed out unknown",
+  "find acme <script> assignment"].map(ask)));
+""",
+        corpus(),
+    )
+    for row in result:
+        assert not row["next"] and not row["choices"] and not row["citations"]
+    assert result[0]["suggestions"] == ["Find remote", "Find timeout"]
+    assert result[1]["suggestions"] == ["Find vpn"]
+    assert "suggestions" not in result[2]
+    assert len(result[3]["suggestions"]) == 3
+    assert "suggestions" not in result[4]
+    assert result[5]["suggestions"] == ["Find login", "Find timed out"]
+    assert result[6]["suggestions"] == ["Find assignment"]
+
+
+def test_free_paraphrase_misses_are_not_automatic_matches():
+    """Independent challenge retained to expose the limit of lexical search."""
+    pairs = [
+        [
+            "Home workers lose access to internal resources when the secure tunnel drops mid-session and keeps reconnecting.",
+            "remote access keeps disconnecting",
+        ],
+        [
+            "Staff see an untrusted site warning on the intranet portal since the security credential lapsed.",
+            "expired SSL cert on internal site",
+        ],
+        [
+            "Hosted phone service users report one-way audio on outbound calls.",
+            "cloud telephony callers can't hear us",
+        ],
+        [
+            "Messages to external partners are bouncing back with delivery failure notices.",
+            "outbound mail being rejected",
+        ],
+        [
+            "Users are prompted for sign-in again and again when connecting from home over the secure tunnel.",
+            "VPN login prompts won't stop",
+        ],
+        ["Shared printer jams on double-sided jobs.", "mailbox storage quota exceeded"],
+        [
+            "New starter wants their desk handset swapped for a headset.",
+            "VPN split tunnel configuration",
+        ],
+        [
+            "Laptop battery drains quickly after overnight standby.",
+            "certificate renewal reminder",
+        ],
+        [
+            "Shared calendar invites show the wrong time zone for overseas attendees.",
+            "softphone dropping calls on Wi-Fi",
+        ],
+        [
+            "Monitor flickers when docked to the workstation.",
+            "phishing message reported by staff",
+        ],
+    ]
+    results = run_js(
+        """
+const {cases,queries}=data;
+const ask=q=>historyAnswer({cases},q,"");
+console.log(JSON.stringify(queries.map(q=>{
+  const result=ask("find "+q);
+  const related=result.explore?historyAnswer({cases},"find "+q,"",true):null;
+  return [result.choices,(result.suggestions||[]).map(s=>ask(s).choices),related?.choices||[]];
+})));
+""",
+        {
+            "cases": [case(i + 1, note) for i, (note, _) in enumerate(pairs)],
+            "queries": [q for _, q in pairs],
+        },
+    )
+    recovered = 0
+    direct = 0
+    for i, (choices, retries, related) in enumerate(results):
+        assert related == ([f"SR {700000001 + i}"] if i in (0, 2, 3, 4) else [])
+        expected = f"SR {700000001 + i}"
+        if i >= 5:
+            assert not choices
+            continue
+        assert set(choices).issubset({expected})
+        direct += expected in choices
+        recovered += expected in choices or any(expected in retry for retry in retries)
+    print(
+        "independent paraphrases, direct and reachable after deliberate retry",
+        direct,
+        recovered,
+    )
+    assert recovered >= 3
+
+
+def explore(cases, topic="vpn disconnect issue"):
+    return run_js(
+        """
+const report={cases:data.cases,stale:["AdoptIQ"]};
+const first=historyAnswer(report,"find "+data.topic,"700000005");
+const second=first.explore?first.openRelated():null;
+const returnValue=[first,second];
+console.log(JSON.stringify(returnValue));
+""",
+        {"cases": cases, "topic": topic},
+    )
+
+
+def test_related_probes_after_rule_freeze():
+    """Each positive competes with all six independent misleading near matches."""
+    pairs = json.loads(
+        (Path(__file__).parent / "fixtures/history_paraphrases.json").read_text()
+    )
+    cases = [case(i + 1, note) for i, (note, _) in enumerate(pairs)]
+    results = run_js(
+        """
+console.log(JSON.stringify(data.queries.map((q,i)=>{
+  const cases=i<6?[data.cases[i],...data.cases.slice(6)]:[data.cases[i]];
+  const initial=historyAnswer({cases},"find "+q,"");
+  const after=initial.explore?historyAnswer({cases},"find "+q,"",true):initial;
+  return [initial.choices,after.choices];
+})));
+""",
+        {"cases": cases, "queries": [q for _, q in pairs]},
+    )
+    for i, (initial, after) in enumerate(results):
+        assert not initial
+        assert set(after).issubset({f"SR {700000001 + i}"} if i < 6 else set())
+    assert results[3][1] == ["SR 700000004"]
+    assert sum(bool(after) for _, after in results) >= 4
+
+
+def test_related_refuses_split_denied_or_ambiguous_evidence():
+    split = case(10, "Secure tunnel")
+    split["observations"].extend(case(11, "Connection lost")["observations"])
+    cases = [
+        split,
+        case(12, "Secure tunnel", impact="Connection lost"),
+        case(13, "VPN stable. Wireless link dropped"),
+        case(14, "No VPN disconnects were seen"),
+        case(15, "Remote access up but phone dropped"),
+        case(16, "VPN disconnects ruled out"),
+        case(17, "VPN and Wi-Fi disconnected"),
+        case(18, "VPN dropped if the link was disabled"),
+        case(19, "Remote access stable; connection lost"),
+        case(20, "VPN " + "had an update " * 15 + "dropped"),
+    ]
+    first, result = explore(cases)
+    assert not first["citations"] and not first["next"]
+    assert result is None and "explore" not in first
+    assert "No related case found" in first["text"]
+    assert not first["choices"]
+    for query in [
+        "vpn",
+        "vpn and wireless disconnect",
+        "vpn timeout drops",
+        "no vpn disconnects",
+        "vpn drops CSCxx12345",
+        "vpn disconnect 42",
+        "phone credential expired",
+    ]:
+        assert explore([], query)[1] is None
+
+
+def test_related_ranking_and_explicit_selection():
+    row = case(3, "Secure tunnel drops", day=2)
+    row["observations"].append(
+        dict(
+            case(21, "This was disputed", day=22)["observations"][0], source="TACTrack"
+        )
+    )
+    rows = [
+        row,
+        case(4, "Secure tunnel drops", day=7),
+        case(5, "VPN disconnected", day=1),
+    ]
+    first, second = explore(rows)
+    assert first["explore"] == "Remote access · Disconnects"
+    assert not first["next"] and not first["choices"] and not first["citations"]
+    assert not second["next"]
+    assert second["choices"] == ["SR 700000005", "SR 700000004", "SR 700000003"]
+    assert "Other evidence · TACTrack" in second["citations"][2]
+    assert "secure tunnel + drops" in second["citations"][2]
+    assert "Problem (matched secure tunnel, drops)" in second["citations"][2]
+    assert "Newer evidence available for SR 700000003" in second["text"]
+    assert "Stale source" in second["citations"][2]
+    single = explore([row])[1]
+    assert not single["next"] and len(single["citations"]) == 1
+    assert explore([case(6, "A VPN disconnect issue")])[1] is None
+    _, many = explore([case(50 + i, "Remote access connection lost") for i in range(9)])
+    assert len(many["choices"]) == 6 and "Showing six" in many["text"]
+
+
+@pytest.mark.parametrize("n", [6, 7, 12, 13, 1000])
+def test_scoped_pages_are_complete_and_stable(n):
+    result = run_js(
+        """
+const cases=Array.from({length:data},(_,i)=>({
+  sr:String(700000000+i),
+  observations:[{source:"AdoptIQ",reference:"obs-"+i,date:"2026-01-04",
+     problem:"Remote access connection lost"}]
+})).reverse();
+function browse(q,related){
+  const first=historyAnswer({cases},q,"700000000",related);
+  if(data===6&&first.page) throw Error("unneeded page controls");
+  const ids=[];
+  for(let start=0;start<data;start+=6){
+    const result=start?first.page.pageAt(start):first;
+    if(result.next||result.choices.length>6||result.citations.length!==result.choices.length)
+      throw Error("ambiguous selection or unbounded evidence");
+    result.choices.forEach((id,i)=>{
+      if(!result.citations[i].startsWith(id+" · ")||!result.citations[i].includes("[obs-"+(start+i)+"]"))
+        throw Error("citation mismatch");
+      ids.push(id);
+    });
+  }
+  if(first.page){
+    for(const value of [-6,1,6.5,NaN,"6",data+6])
+      if(first.page.pageAt(value)!==null) throw Error("invalid offset");
+    if(first.page.pageAt(0).text!==first.text) throw Error("ranking drift");
+  }
+  return ids;
+}
+console.log(JSON.stringify([browse("Show cases",false),browse("find remote access",false),browse("find VPN disconnects",true),
+  browse('find "remote access"',false)]));
+""",
+        n,
+    )
+    expected = [f"SR {700000000 + i}" for i in range(n)]
+    assert result == [expected] * 4
+
+
+def test_coverage_stays_with_page_until_new_review():
+    report = {
+        "sources": {"AdoptIQ": "2026-01-04", "TACTrack": "Unavailable or incomplete"},
+        "disabled": ["TACTrack"],
+        "stale": ["AdoptIQ"],
+        "cases": [case(i, "Secure tunnel drops") for i in range(7)],
+    }
+    first, later, back, new = run_js(
+        """
+const first=historyAnswer(data,"find vpn disconnect issue","",true);
+data.sources.AdoptIQ="Unavailable or incomplete";
+data.cases=[];
+const later=first.page.pageAt(6);
+const back=later.page.pageAt(0);
+const fresh=historyAnswer(data,"show cases","");
+console.log(JSON.stringify([first,later,back,fresh]));
+""",
+        report,
+    )
+    assert first["coverage"] == later["coverage"] == back["coverage"]
+    assert "(stale)" in later["coverage"] and "Disabled" in later["coverage"]
+    assert len(later["choices"]) == 1 and not later["next"]
+    assert new["coverage"] != first["coverage"] and "Unavailable" in new["coverage"]
+    assert not new["choices"] and not new["citations"]
+
+
+def test_related_filters_contradictions_but_preserves_literal_mentions():
+    statements = [
+        "Secure tunnel disconnects weren't observed",
+        "VPN drops were excluded",
+        "VPN drops couldn’t be reproduced",
+        "VPN remained connected despite reported drops",
+        "VPN disconnections are a myth",
+        "If the VPN drops during travel, who do I call?",
+        "Could a VPN drop corrupt my files?",
+        "Suppose the secure tunnel disconnects mid-upload.",
+        "The VPN stayed connected despite a reported drop",
+        "VPN drops were never seen",
+        "Secure tunnel dropped repeatedly",
+    ]
+    rows = [case(i + 1, text) for i, text in enumerate(statements)]
+    _, leads = explore(rows)
+    assert leads["choices"] == ["SR 700000011"] and not leads["next"]
+    assert "dropped repeatedly" in leads["citations"][0]
+    literal, retry = explore(rows, "vpn drops excluded")
+    assert literal["choices"] == ["SR 700000002"] and retry is None
+    assert "mention can include a denial" in literal["text"]
+
+
+def test_miss_cannot_suggest_dropping_a_negative_qualifier():
+    queries = [
+        "no login",
+        "login without outage",
+        "login except timeout",
+        "never login",
+        "vpn drops weren’t observed",
+        "not vpn disconnect",
+        "vpn drops excluded",
+        "could a vpn drop corrupt my files",
+        "vpn drops ruled out",
+    ]
+    answers = run_js(
+        """
+console.log(JSON.stringify(data.queries.map(q=>historyAnswer(
+  {cases:data.rows},"find "+q,"700000001"))));
+""",
+        {"queries": queries, "rows": [case(1, "Login"), case(2, "VPN drops")]},
+    )
+    for q, row in zip(queries, answers, strict=True):
+        assert not row["citations"] and not row["next"] and not row["choices"], q
+        assert "suggestions" not in row and "explore" not in row, q
+
+
+def test_inability_is_still_a_symptom():
+    for phrase, query in [
+        ("Caller on phone service couldn't hear", "telephony one way audio"),
+        ("Could not sign in", "login blocked"),
+        ("Secure tunnel prompts keep appearing", "VPN login prompts won’t stop"),
+    ]:
+        _, leads = explore([case(1, phrase)], query)
+        assert leads and leads["choices"] == ["SR 700000001"], phrase
+
+
+def test_older_split_field_evidence_keeps_observation_dates_and_scope():
+    row = case(1, "Disk report", impact="Support delayed", resolution="Full in 2024.11")
+    newer = dict(
+        case(2, "Correction received", day=3)["observations"][0], source="TACTrack"
+    )
+    row["observations"].insert(0, newer)
+    hit, _ = explore([row], "disk full")
+    cited = hit["citations"][0]
+    assert "Newer evidence available for SR 700000001" in hit["text"]
+    assert "separate fields" in hit["text"]
+    assert "Direct match · AdoptIQ [A1] · 2026-01-01" in cited
+    assert "Other evidence · TACTrack [A2] · 2026-01-03" in cited
+    assert "Problem (matched disk)" in cited and "Impact · Support delayed" in cited
+    assert "Resolution (matched full)" in cited and "2024.11" in cited
+    assert not explore([row], "port")[0]["citations"]
+    assert not explore([row], "disk correction")[0]["citations"]
+    newer["date"] = "2026-01-01"
+    assert "Newer evidence" not in explore([row], "disk full")[0]["text"]
+
+
+def test_only_ranking_terms_receive_credit_and_full_field_match_is_not_split():
+    row = case(
+        1, "Sign in error", impact="login delayed", resolution="Login error cleared"
+    )
+    direct, _ = explore([row], "login error")
+    assert "separate fields" not in direct["text"]
+    cited = direct["citations"][0]
+    assert "Problem (matched error)" in cited
+    assert "Impact (matched login)" in cited
+    assert "Resolution (matched login, error)" in cited
+    alias, _ = explore([case(2, "Training", impact="Sign in delayed")], "login")
+    assert "Impact (matched sign in)" in alias["citations"][0]
+    assert "login → sign in" in alias["citations"][0]
+    assert not alias["next"]
+
+
+def test_date_notice_stays_on_page_with_older_hit():
+    rows = [case(i, "Router offline", day=i) for i in range(1, 8)]
+    rows[0]["observations"].append(case(8, "Repaired", day=20)["observations"][0])
+    first, last = run_js(
+        """
+const hit=historyAnswer({cases:data},"find router","");
+console.log(JSON.stringify([hit,hit.page.pageAt(6)]));
+""",
+        rows,
+    )
+    assert "Newer evidence" not in first["text"]
+    assert "Newer evidence available for SR 700000001" in last["text"]
+    assert "Repaired" in last["citations"][0] and not last["next"]
+
+
+def test_literal_technical_phrases_and_unseen_near_misses():
+    rows = [
+        case(1, "Edge-XR v1.4.0."),
+        case(2, "XR and Edge"),
+        case(3, "Edge", impact="XR"),
+        case(4, "Edge-XR v1.4.01"),
+        case(5, "Edge-XR-Pro v1.4.0-beta"),
+        case(6, "xEdge-XR v1.4.0.3"),
+        case(7, "edge.xr v1-4-0"),
+        case(8, "net_core foo:bar case_id:A7b v2-0"),
+        case(9, "Recovery", resolution="Call foo::bar(); [case_id:A7]: v2.0."),
+        case(10, "Sign-in broken", impact="login"),
+        case(11, "Cafe\u0301 sign in"),
+        case(12, "prelogin.login_XR C++17"),
+        case(13, "Login error after upgrade", day=9),
+        case(14, "Login error", day=2),
+        case(15, "v1.4.0-rc and (v1.4.0)", day=3),
+    ]
+    probes = {
+        'find "Edge-XR"': [1, 4],
+        'find "Edge-XR v1.4.0"': [1],
+        "search “v1.4.0”": [15, 1],
+        'find "edge.xr"': [7],
+        'find "net.core"': [],
+        'find "foo::bar"': [9],
+        'find "case_id:A7"': [9],
+        'find "v2.0"': [9],
+        'find "C++"': [],
+        'find "login"': [13, 14, 10],
+        'find "sign in"': [11],
+        'find "café sign in"': [11],
+        'find "edge.*"': [],
+        'find "VPN disconnect"': [],
+        'find "v1.4.0" other': [],
+        'find "Edge" "XR"': [],
+        'find "Edge-XR': [],
+        'find "700000001"': [],
+        'find "SR 700000001"': [],
+        'find "1.4.0"': [],
+        'find "login 42"': [],
+        'find "v1.4.0 42"': [],
+        "find v1.4.0": [],
+    }
+    results = run_js(
+        """
+console.log(JSON.stringify(data.queries.map(q=>historyAnswer({cases:data.rows},q,"700000099"))));
+""",
+        {"queries": list(probes), "rows": rows},
+    )
+    for (query, expected), row in zip(probes.items(), results, strict=True):
+        assert row["choices"] == [f"SR {700000000 + i}" for i in expected], query
+        assert len(row["citations"]) == len(expected)
+        assert "suggestions" not in row and "explore" not in row
+        if len(expected) != 1:
+            assert not row["next"]
+    assert "Resolution (matched foo::bar)" in results[5]["citations"][0]
+    assert "Impact (matched login)" in results[9]["citations"][-1]
+
+
+def defect_questions(rows, queries):
+    return run_js(
+        """
+    const report={cases:data.rows,stale:["TACTrack"]};
+    console.log(JSON.stringify(data.queries.map(q=>historyAnswer(report,q,"700000099"))))
+    """,
+        {"rows": rows, "queries": queries},
+    )
+
+
+def test_defect_reference_boundaries_agree_with_milestone_extraction():
+    from csconsole_myagent.history_sources import milestone_matches
+
+    rows = [
+        dict(case(i, text), review_differences=[])
+        for i, text in enumerate(
+            [
+                "Linked CSCxx12345",
+                "CSCxx12345_extra",
+                "[CSCxX12345]",
+                "CSCxx123456",
+                "CSCxx12345 not involved",
+                "CSCxx12345y",
+                "CSCxx12345#",
+                "CSCxx12345 and CSCyy54321",
+                "年CSCxx12345",
+                "CSCxx12345²",
+                "_CSCxx12345",
+                "(see cscXX12345).",
+                "XCSCxx12345",
+                "CSCxx1234",
+                "CSCxx１２３４５",
+                "CSCxx12346",
+                "CSCxx12345é",
+            ],
+            1,
+        )
+    ]
+    refs = milestone_matches(
+        [{"id": "example", "summary": "CSCxx12345"}], {"cases": rows, "sources": []}
+    )
+    expected = ["SR " + hit["sr"] for hit in refs["matches"]]
+    assert len(expected) == 6
+    for result in defect_questions(
+        rows,
+        [
+            "CSCxx12345",
+            "find CSCxx12345",
+            "defect: cscXX12345",
+            "search bug [CSCxx12345]",
+            'find "CSCxx12345"',
+            "show cases mentioning “CSCxx12345”",
+            "(CSCxx12345)?",
+            "Have we seen CSCxx12345 before?",
+        ],
+    ):
+        assert result["choices"] == expected
+        assert not result["next"]
+        assert "A mention can include a denial" in result["text"]
+        assert "not involved" in str(result["citations"])
+
+
+def test_one_defect_requires_selection_and_keeps_sources_separate():
+    row = case(7, "Different observation", day=6)
+    row["observations"].append(
+        dict(
+            case(8, "", impact="No CSCqz00001 here", resolution="CSCqz00001 reviewed")[
+                "observations"
+            ][0],
+            source="TACTrack",
+        )
+    )
+    result, miss = defect_questions([row], ["CSCQZ00001", "CSCqy00001"])
+    assert result["choices"] == ["SR 700000007"] and not result["next"]
+    assert "Choose an SR" in result["text"] and "Newer evidence" in result["text"]
+    for cue in [
+        "Impact (matched CSCQZ00001)",
+        "Resolution (matched CSCQZ00001)",
+        "TACTrack [A8]",
+        "Stale source",
+        "2026-01-01",
+    ]:
+        assert cue in result["citations"][0]
+    assert not miss["choices"] and not miss["citations"] and not miss["next"]
+
+
+def test_defect_malformed_and_mixed_never_fall_back_to_words():
+    bad = [
+        "CSCxx",
+        "CSCxx1234",
+        "CSCxx123456",
+        "XCSCxx12345",
+        "CSCÄB12345",
+        "CSCKx12345",
+        "CSCxx１２３４５",
+        "CSCxx12345_extra",
+        "CSCxx12345 or CSCyy54321?",
+        "CSCxx12345 CSCxx12345",
+        "CSCxx12345 not involved",
+        "CSCxx12345 700000001",
+        "CSCxx12345#",
+        "[CSCxx12345)",
+        '“CSCxx12345"',
+        "CSC-xx12345",
+        "CSCxx 12345",
+    ]
+    rows = [case(i, text) for i, text in enumerate(bad + ["CSCxx12345"], 1)]
+    for query, result in zip(
+        bad, defect_questions(rows, ["find " + q for q in bad]), strict=True
+    ):
+        assert (
+            not result["choices"] and not result["citations"] and not result["next"]
+        ), query
+        assert not result.get("suggestions") and not result.get("related")
+
+
+def test_related_questions_and_exercises_are_not_incident_reports():
+    notes = [
+        "Could you tell me what usually happens when a VPN drops mid-upload?",
+        "I'm not sure whether the email bounced or is just delayed.",
+        "Training scenario: the trainee's VPN drops during login, so practice the reconnect steps.",
+        "In tomorrow's simulation, assume the client's email bounced and draft a reply.",
+        "I wonder if VPN drops get logged anywhere.",
+        "Can you explain how to check whether an email bounced?",
+        "VPN drops? No.",
+        "Email bounced？！ The sender was checking the instructions.",
+        "Please investigate whether the VPN dropped",
+        "Did the mail bounce",
+        "VPN disconnects are possible",
+        "Training exercise: mail bounced.",
+        "My VPN drops every hour since this morning's update. Can you look into it?",
+        "The invoice email bounced back from the vendor today. What should I check first?",
+        "Need details? Secure tunnel disconnected again.",
+        "VPN drops? Email bounced this morning.",
+    ]
+    rows = [case(i + 1, note) for i, note in enumerate(notes)]
+    for query, expected in [
+        ("remote access keeps disconnecting", [13, 15]),
+        ("outbound mail being rejected", [14, 16]),
+    ]:
+        first, leads = explore(rows, query)
+        assert not first["citations"] and not first["next"]
+        assert not leads["next"]
+        assert set(leads["choices"]) == {f"SR {700000000 + i}" for i in expected}
+        assert len(leads["citations"]) == 2
+    direct, retry = explore([case(1, "VPN drops? No.")], "vpn drops")
+    assert direct["choices"] == ["SR 700000001"] and retry is None
+    assert "mention can include a denial" in direct["text"]
+
+
+def test_uncertain_query_does_not_offer_to_drop_qualifiers():
+    cases = [case(1, "VPN dropped"), case(2, "Email bounced")]
+    for query in [
+        "could mail bounce",
+        "possible vpn disconnects",
+        "whether email bounced",
+        "simulated vpn drops",
+        "did the vpn drop",
+    ]:
+        miss, second = explore(cases, query)
+        assert not miss["choices"] and not miss["citations"] and not miss["next"]
+        assert not miss.get("suggestions") and second is None
+
+
+def test_related_offer_resumes_once_and_ranks_across_probe_boundary():
+    result = run_js(
+        """
+const seen=[];
+const detect=historyConcepts;
+historyConcepts=value=>{seen.push(value);return detect(value)};
+const first=historyAnswer({cases:data,stale:["AdoptIQ"]},"find VPN disconnect issue","");
+const before=seen.slice();
+const leads=first.openRelated();
+const again=first.openRelated();
+console.log(JSON.stringify([first,before,leads,again,seen]));
+""",
+        [
+            case(1, "VPN only"),
+            case(2, "Secure tunnel dropped"),
+            case(3, "Disconnected"),
+            case(4, "VPN disconnect"),
+        ],
+    )
+    first, before, leads, again, seen = result
+    assert before == ["vpn disconnect issue", "VPN only", "Secure tunnel dropped"]
+    assert seen == before + ["Disconnected", "VPN disconnect"]
+    assert "70000000" not in str(first) and "Secure tunnel" not in str(first)
+    assert not first["citations"] and not first["next"] and not first["choices"]
+    assert leads == again and leads["choices"] == ["SR 700000004", "SR 700000002"]
+    assert not leads["next"] and "Stale source" in leads["citations"][0]
+
+
+def test_no_related_offer_for_unseen_half_matches_or_question_only_cases():
+    first, second = explore(
+        [
+            case(1, "Email only"),
+            case(2, "Delivery failure"),
+            case(3, "Did the mail bounce?"),
+            case(4, "Training scenario: email bounced."),
+        ],
+        "outbound mail being rejected",
+    )
+    assert second is None and "explore" not in first
+    assert not first["citations"] and "No related case found" in first["text"]
+
+
+def test_related_offer_bounded_miss_and_last_row_hit():
+    result = run_js(
+        """
+const cases=Array.from({length:1000},(_,i)=>({...data,sr:String(700001000+i)}));
+const times=[];
+for(let i=0;i<9;i++){
+  const start=performance.now();
+  const miss=historyAnswer({cases},"find vpn disconnect issue","");
+  times.push(performance.now()-start);
+  if(miss.explore||miss.openRelated||miss.citations.length) throw Error("dead end");
+}
+cases.at(-1).observations=[{...data.observations[0],problem:"Secure tunnel disconnected"}];
+const hit=historyAnswer({cases},"find vpn disconnect issue","");
+console.log(JSON.stringify([times.sort((a,b)=>a-b)[4],hit,hit.openRelated()]));
+""",
+        case(1, "Portal sign-in blocked"),
+    )
+    median, offer, leads = result
+    assert not offer["citations"] and not offer["next"]
+    assert leads["choices"] == ["SR 700001999"]
+    print("1000 related miss observations, median ms", round(median, 2))
+
+
+def test_keyword_retry_deduplicates_aliases_and_requires_an_sr_choice():
+    result = run_js(
+        """
+const report={cases:data};
+const first=historyAnswer(report,"find login signin sign in gateway drops","700000003");
+const retry=historyAnswer(report,first.suggestions[0],"",false,undefined,first.keywordRetry);
+const typed=historyAnswer(report,"Find login","");
+const status=historyAnswer(report,"Latest status",retry.next);
+console.log(JSON.stringify([first,retry,typed,status]));
+""",
+        [case(1, "Login training only"), case(2, "Gateway"), case(3, "Drops")],
+    )
+    first, retry, typed, status = result
+    assert first["suggestions"] == ["Find login", "Find gateway", "Find drops"]
+    assert not first["citations"] and not first["next"]
+    assert retry["choices"] == ["SR 700000001"] and not retry["next"]
+    assert "Broader search" in retry["text"] and "Choose an SR" in retry["text"]
+    assert typed["next"] == "700000001" and "Broader search" not in typed["text"]
+    assert "leadScope" not in typed and "leadScope" not in first
+    assert "Only “login”" in retry["leadScope"] and "gateway" not in retry["leadScope"]
+    assert typed["citations"] == retry["citations"]
+    assert "Choose an SR" in status["text"]
+
+
+def test_keyword_retry_preserves_scope_warning_on_every_page():
+    result = run_js(
+        """
+const report={cases:data};
+const first=historyAnswer(report,"find remote missing","");
+const result=historyAnswer(report,first.suggestions[0],"",false,undefined,first.keywordRetry);
+console.log(JSON.stringify([result,result.page.pageAt(6)]));
+""",
+        [case(i + 1, "Remote training") for i in range(7)],
+    )
+    for page in result:
+        assert "Broader search" in page["text"] and "Choose an SR" in page["text"]
+        assert not page["next"] and "remote" in page["text"]
+        assert (
+            "Only “remote”" in page["leadScope"] and "missing" not in page["leadScope"]
+        )
+    assert result[1]["choices"] == ["SR 700000007"]
+
+
+def test_no_retry_for_unknown_filter_or_exclusion_syntax():
+    rows = [
+        case(1, "Printer jam status open"),
+        case(2, "Login mobile"),
+        case(3, "Gateway access"),
+    ]
+    queries = [
+        "find printer jam status:open",
+        "find login -mobile",
+        "find gateway −access",
+        "find login owner:unknown",
+        "find login without mobile outage",
+    ]
+    results = run_js(
+        """console.log(JSON.stringify(data.queries.map(q=>historyAnswer({cases:data.rows},q,"700000001"))));""",
+        {"rows": rows, "queries": queries},
+    )
+    for q, result in zip(queries, results, strict=True):
+        assert (
+            not result["next"]
+            and not result["citations"]
+            and not result.get("suggestions")
+        ), q
+        assert not result.get("explore") and not result.get("keywordRetry")
+
+
+def test_manager_exact_case_and_shared_reference_beyond_first_page():
+    rows = [
+        ["Example", "TAC", "Identical title", "Owner", "Open", f"SR {700000100 + i}"]
+        for i in range(8)
+    ]
+    shared = [
+        "Example",
+        "Shared defect",
+        "CSCXX12345",
+        "",
+        "Check impact",
+        "700000100, 700000107",
+    ]
+    warning = ["Example", "Coverage", "TAC older than 7 days", "", "", ""]
+    rows += [
+        shared,
+        warning,
+        ["Example", "Plan", "SR 700000107 CSCXX12345", "", "", "SR 700000107"],
+    ]
+    answers = run_js(
+        """
+console.log(JSON.stringify(data.q.map(q=>managerQuestion(data.rows,q,false))));
+""",
+        {
+            "rows": rows,
+            "q": [
+                "TAC cases",
+                "Shared defects",
+                "cscXX12345",
+                "SR #700000107",
+                "700000107",
+                "700000108",
+                "CSCxx12346",
+                "70000010",
+                "SR 700000107 and close",
+                "CSCxx12345 700000100",
+                "CSCxx123450",
+                "XCSCxx12345",
+                "CSCKx12345",
+            ],
+        },
+    )
+    tac, group, code, sr, bare, missing, other, *bad = answers
+    assert "6 of 9" in tac["message"] and tac["sources"] == rows[:6] + [warning]
+    assert group["sources"] == code["sources"] == [shared, warning]
+    assert "common cause" in group["message"]
+    assert (
+        sr == bare
+        and sr["sources"] == [rows[7], warning]
+        and "coverage limits" in sr["message"]
+    )
+    assert missing["sources"] == other["sources"] == [warning]
+    assert all(not item["sources"] for item in bad)
+
+
+def test_manager_defect_rejects_unresolved_duplicate_or_foreign_references():
+    a = ["Example", "TAC", "Case", "", "", "SR 700000101"]
+    b = ["Example", "TAC", "Case", "", "", "SR 700000102"]
+    shared = ["Example", "Shared defect", "CSCXX12345", "", "", "700000101, 700000102"]
+    answers = run_js(
+        """
+console.log(JSON.stringify(data.map(rows=>managerQuestion(rows,"Shared defects",false))));
+""",
+        [
+            [a, shared],
+            [a, b, b, shared],
+            [a, b, shared, shared],
+            [a, ["Other", *b[1:]], shared],
+            [a, b, [*shared[:-1], "700000101, 700000101"]],
+            [a, b, [*shared[:-1], "700000101, 7000001020"]],
+        ],
+    )
+    assert all(not item["sources"] and "700000" not in str(item) for item in answers)
+
+
+@pytest.mark.parametrize("count", [6, 7, 12, 13, 1000])
+def test_manager_pages_keep_exact_sources_and_repeat_only_warnings(count):
+    result = run_js(
+        """
+const hits=Array.from({length:data},(_,i)=>["A","Overdue","Check deployment","Owner","Pending","ref-"+i]);
+const gap=["A","Coverage","Partial","","",""];
+const compare=["A","Comparison gaps","Previous book unavailable","","",""];
+const unrelated=["A","Barrier","Check deployment","","",""];
+const first=managerQuestion([...hits,unrelated,gap,compare],"Overdue actions",true);
+const lookup=first.page?.pageAt;
+if((data>6)!==!!lookup) throw Error("unexpected paging");
+const seen=[];
+for(let start=0;start<data;start+=6){
+  const page=start?lookup(start):first;
+  const rows=page.sources;
+  if(rows.at(-1)!==compare||rows.at(-2)!==gap||!page.message.includes("coverage limits"))
+    throw Error("lost coverage");
+  if(rows.length>8||rows.includes(unrelated)) throw Error("unbounded or unrelated");
+  seen.push(...rows.slice(0,-2).map(r=>hits.indexOf(r)));
+}
+if(lookup){
+  for(const invalid of [1,-6,data,6.5,"6",Infinity,null,NaN]) if(lookup(invalid)) throw Error("bad offset");
+  if(lookup(0).sources[0]!==hits[0]) throw Error("lost original citation");
+}
+console.log(JSON.stringify(seen));
+""",
+        count,
+    )
+    assert result == list(range(count))
+
+
+def test_manager_later_page_keeps_shared_defect_drilldown():
+    rows = [
+        ["Example", "TAC", "Sign in", "Owner", "Open", f"SR {700000100 + i}"]
+        for i in range(6)
+    ]
+    rows.append(
+        ["Example", "Shared defect", "CSCXX12345", "", "", "700000100, 700000105"]
+    )
+    result = run_js(
+        """
+const page=managerQuestion(data,"TAC cases",false).page.pageAt(6);
+console.log(JSON.stringify([page.sources,page.links.get(page.sources[0]),page.message]));
+""",
+        rows,
+    )
+    assert result[0] == rows[6:] and result[1] == ["700000100", "700000105"]
+    assert "common cause" in result[2]
+
+
+def test_wireless_loss_opt_in_fictional_challenges():
+    samples = json.loads(
+        (Path(__file__).parent / "fixtures/history_wireless.json").read_text()
+    )
+    # Development, general library holdout, focused loss-language holdout.
+    for sample, expected in zip(samples, ({1, 2}, {1}, {1, 3, 4}), strict=True):
+        notes = sample["positives"] + sample["negatives"]
+        rows = [case(i + 1, note) for i, note in enumerate(notes)]
+        miss, result = explore(rows, "office Wi-Fi disconnection")
+        assert not miss["choices"] and not miss["citations"] and not miss["next"]
+        if not expected:
+            assert not result
+            continue
+        assert result["leadScope"].startswith("Related lead · Wireless · Disconnects")
+        assert not result["next"]
+        assert set(result["choices"]) == {f"SR {700000000 + i}" for i in expected}
+        for choice, citation in zip(
+            result["choices"], result["citations"], strict=True
+        ):
+            assert notes[int(choice.split()[1]) - 700000001] in citation
+        assert not explore(
+            rows[len(sample["positives"]) :], "office Wi-Fi disconnection"
+        )[1]
+
+
+def test_wireless_loss_requires_an_actual_network_link_in_one_passage():
+    rows = [
+        case(i + 1, note)
+        for i, note in enumerate(
+            [
+                "Laptop lost its wireless mouse",
+                "The wireless connection lost packets",
+                "We ruled out loss of wireless connectivity",
+                "The WiFi link was lost in a training example",
+                "Wireless link was stable while VPN dropped",
+                "Wireless link lost?",
+                "We suspected the Wi-Fi dropped but the device stayed online",
+                "Lost its wireless link and login timed out",
+                "Risk of losing the wireless link",
+                "The laptop lost its credentials. Wireless link functional",
+            ]
+        )
+    ]
+    rows.append(case(20, "Laptop lost its", impact="wireless link"))
+    assert explore(rows, "office Wi-Fi disconnection")[1] is None
+    hit = case(40, "Laptop keeps losing its wireless link")
+    miss, lead = explore(rows + [hit], "office Wi-Fi disconnection")
+    assert miss["explore"] == "Wireless · Disconnects"
+    assert lead["choices"] == ["SR 700000040"]
+    assert "losing its wireless link" in lead["citations"][0]
+
+
+def test_wifi_cutouts_with_location_only_as_deliberate_leads():
+    samples = json.loads(
+        (Path(__file__).parent / "fixtures/history_wifi_cutouts.json").read_text()
+    )
+    for sample, expected in zip(samples, ({2, 4, 6, 8}, {1, 4, 6}), strict=True):
+        notes = sample["positives"] + sample["negatives"]
+        rows = [case(i + 1, note) for i, note in enumerate(notes)]
+        first, lead = explore(rows, "office Wi-Fi disconnection")
+        assert not first["next"] and not first["choices"] and not first["citations"]
+        assert first["explore"] == "Wireless · Disconnects" and not lead["next"]
+        assert set(lead["choices"]) == {f"SR {700000000 + i}" for i in expected}
+        for choice, citation in zip(lead["choices"], lead["citations"], strict=True):
+            assert notes[int(choice.split()[1]) - 700000001] in citation
+        assert not explore(
+            rows[len(sample["positives"]) :], "office Wi-Fi disconnection"
+        )[1]
+
+
+def test_wifi_cutout_rejects_other_subjects_and_scope_changes():
+    rows = [
+        case(i + 1, note)
+        for i, note in enumerate(
+            [
+                "Audio over Wi-Fi at the library keeps cutting out",
+                "Wi-Fi in the conference room mic cuts out",
+                "Wi-Fi in the break room cuts out only if the router is unplugged",
+                "Wi-Fi cut out of scope for this project",
+                "Wi-Fi cuts out the need for cables",
+                "Wi-Fi cuts out background noise",
+                "Wi-Fi in the office keeps cutting out?",
+                "Wi-Fi at the library cuts out, but that report was incorrect",
+                "Wi-Fi cuts out during a training exercise",
+                "Wi-Fi at the desk and Bluetooth headset keeps cutting out",
+                "Wireless mouse at the front desk cuts out",
+                "Wi-Fi in the lab cuts out and login is blocked",
+            ]
+        )
+    ]
+    rows.append(case(20, "Wi-Fi at the library", impact="keeps cutting out"))
+    assert not explore(rows, "office Wi-Fi disconnection")[1]
+    miss, lead = explore(
+        [case(30, "Laptop lost its wireless link")],
+        "Wi-Fi at the library keeps cutting out",
+    )
+    assert not miss["choices"] and lead["choices"] == ["SR 700000030"]
+    assert not lead["next"] and "Other details may differ" in lead["leadScope"]
+
+
+def test_affirmative_narratives_and_speculative_lookalikes():
+    samples = json.loads(
+        (Path(__file__).parent / "fixtures/history_narratives.json").read_text()
+    )
+    queries = [
+        "vpn disconnect issue",
+        "outbound mail delivery failed",
+        "ssl cert expired",
+        "portal sign in blocked",
+    ]
+    # Retain existing abstention on mixed services or a negative in the passage.
+    excluded = {(0, 0): {1}, (1, 1): {3}, (2, 1): {1}}
+    for batch, groups in enumerate(samples):
+        for service, (query, group) in enumerate(zip(queries, groups, strict=True)):
+            notes = group["positives"] + group["negatives"]
+            rows = [case(i + 1, note) for i, note in enumerate(notes)]
+            miss, lead = explore(rows, query)
+            assert not miss["next"] and not miss["citations"] and not miss["choices"]
+            expected = set(range(1, len(group["positives"]) + 1)) - excluded.get(
+                (batch, service), set()
+            )
+            assert set(lead["choices"]) == {f"SR {700000000 + i}" for i in expected}
+            assert not lead["next"]
+            for choice, citation in zip(
+                lead["choices"], lead["citations"], strict=True
+            ):
+                assert notes[int(choice.split()[1]) - 700000001] in citation
+            assert not explore(rows[len(group["positives"]) :], query)[1]
+
+
+def test_uncertain_narrative_cannot_become_a_retry_but_literal_search_survives():
+    rows = [case(1, "Staff suspect VPN dropped"), case(2, "Staff confirm VPN dropped")]
+    for query in [
+        "rumor VPN disconnect issue",
+        "staff suspect VPN disconnect",
+        "training guide VPN disconnect",
+        "user asks what happens when VPN drops",
+    ]:
+        miss, lead = explore(rows, query)
+        assert not lead and not miss.get("suggestions") and not miss["choices"]
+    direct, lead = explore(rows, "vpn dropped")
+    assert not lead and set(direct["choices"]) == {"SR 700000001", "SR 700000002"}
+    quoted, _ = explore(rows, '"Staff suspect VPN dropped"')
+    assert quoted["choices"] == ["SR 700000001"]
+    _, selected = explore(rows)
+    assert selected["choices"] == ["SR 700000002"]
+
+
+def test_tentative_causes_keep_the_reported_symptom_only():
+    sample = json.loads(
+        (Path(__file__).parent / "fixtures/history_tentative_causes.json").read_text()
+    )
+    queries = [
+        "vpn disconnect issue",
+        "outbound mail delivery failed",
+        "ssl cert expired",
+        "portal sign in blocked",
+    ]
+    for group, query, eligible, extra in zip(
+        sample["groups"],
+        queries,
+        ({2, 3}, {2, 3}, {1, 2}, {1, 3}),
+        ("vpn", "email", None, None),
+        strict=True,
+    ):
+        notes = group["positives"] + group["negatives"] + sample.get(extra, [])
+        rows = [case(i + 1, note) for i, note in enumerate(notes)]
+        miss, lead = explore(rows, query)
+        assert not miss["next"] and not miss["citations"] and not miss["choices"]
+        ids = {str(700000000 + i) for i in eligible}
+        assert set(lead["tentative"]) == ids
+        assert set(lead["choices"]) == {"SR " + sr for sr in ids}
+        assert not lead["next"] and "Cause unverified" in lead["text"]
+        for choice, citation in zip(lead["choices"], lead["citations"], strict=True):
+            assert notes[int(choice.split()[1]) - 700000001] in citation
+        assert not explore(rows[3:], query)[1]
+
+
+def test_tentative_explanation_cannot_supply_the_event_or_override_a_denial():
+    rows = [
+        case(i + 1, note)
+        for i, note in enumerate(
+            [
+                "Email bounced, suspected cause: VPN dropped",
+                "VPN unavailable, possible cause: connection lost",
+                "VPN dropped, possible cause: gateway failure but false alarm",
+                "VPN dropped, suspected cause: router?",
+                "VPN dropped, suspected cause:",
+                "VPN dropped, suspected cause under investigation",
+                "Staff suspect the VPN dropped, possible cause: power",
+                "User denied that the VPN dropped, possible cause: power",
+                "“VPN dropped”, suspected cause: link fault",
+                "No VPN dropped, possible cause: mistaken report",
+                "Suspected cause: VPN dropped",
+            ]
+        )
+    ]
+    assert not explore(rows)[1]
+    first, lead = explore(
+        rows
+        + [
+            case(20, "VPN dropped, suspected cause: power"),
+            case(21, "VPN dropped. Suspected cause: power"),
+        ]
+    )
+    assert set(lead["choices"]) == {"SR 700000020", "SR 700000021"}
+    assert lead["tentative"] == ["700000020"]
+    assert not first["citations"]
+    literal, _ = explore(rows, '"suspected cause: VPN dropped"')
+    assert "SR 700000001" in literal["choices"]
+    query, expanded = explore(rows, "vpn disconnect issue, suspected cause: power")
+    assert not query.get("suggestions") and not expanded
+
+
+def test_related_cause_warning_is_local_to_the_matching_page():
+    rows = [case(n, "VPN dropped") for n in range(1, 7)]
+    rows.append(case(7, "VPN dropped — likely root cause: router restart"))
+    first, last = run_js(
+        """
+const offer=historyAnswer({cases:data},"find vpn disconnect issue","");
+const first=offer.openRelated();
+console.log(JSON.stringify([first,first.page.pageAt(6)]));
+""",
+        rows,
+    )
+    assert not first.get("tentative") and "Cause unverified" not in first["text"]
+    assert last["tentative"] == ["700000007"] and "Cause unverified" in last["text"]
+    miss, lead = explore(rows, "vpn disconnect issue likely root cause")
+    assert not lead and not miss.get("suggestions")
+
+
+def test_correction_notices_are_evidence_not_new_incidents():
+    samples = json.loads(
+        (Path(__file__).parent / "fixtures/history_corrections.json").read_text()
+    )
+    for group, incident, query, expected in zip(
+        samples,
+        ["VPN dropped", "Email bounced"],
+        ["remote access keeps disconnecting", "outbound mail being rejected"],
+        [{1, 2, 3, 4, 5, 6}, {1, 3}],
+        strict=True,
+    ):
+        notes = group["corrections"] + group["controls"]
+        rows = []
+        for i, note in enumerate(notes):
+            row = case(i + 1, incident)
+            newer = case(100 + i, note, day=2)["observations"][0]
+            newer.update(source="TACTrack")
+            row["observations"].append(newer)
+            rows.append(row)
+        results = run_js(
+            """
+console.log(JSON.stringify(data.rows.map(row=>{
+  const search=observations=>historyAnswer({cases:[{...row,observations}]},"find "+data.query,"",true);
+  const result=search(row.observations);
+  const reversed=search([...row.observations].reverse());
+  if(JSON.stringify(result)!==JSON.stringify(reversed)) throw Error("ordering changed");
+  return [result,search(row.observations.slice(1)).choices];
+})));
+""",
+            {"rows": rows, "query": query},
+        )
+        for i, (lead, alone) in enumerate(results):
+            sr = rows[i]["sr"]
+            assert lead["choices"] == ["SR " + sr] and not lead["next"]
+            assert notes[i] in lead["citations"][0]
+            if i < len(group["corrections"]):
+                assert not alone
+            if i + 1 in expected:
+                assert lead["corrections"] == {
+                    sr: f"Review possible correction (later) · 2026-01-02 · TACTrack [A{100 + i}]"
+                }
+                assert lead["corrections"][sr] in lead["text"]
+            else:
+                assert "corrections" not in lead
+
+
+def test_correction_scope_date_and_page():
+    rows = [case(i, "VPN dropped", day=2) for i in range(1, 8)]
+    for i, (note, day) in enumerate(
+        [
+            ("Correction: VPN dropped", 1),
+            ("Correction: email bounced", 3),
+            ("Was the VPN drop a false alarm?", 3),
+            ("VPN drop cannot be ruled out", 3),
+            ("Correction: VPN. Session dropped", 3),
+            ("VPN drop was not a false alarm", 3),
+            ("False alarm on VPN drops", 2),
+        ]
+    ):
+        rows[i]["observations"].append(case(101 + i, note, day=day)["observations"][0])
+    first, last = run_js(
+        """
+const result=historyAnswer({cases:data},"find remote access keeps disconnecting","",true);
+console.log(JSON.stringify([result,result.page.pageAt(6)]));
+""",
+        rows,
+    )
+    assert "corrections" not in first and "possible correction" not in first["text"]
+    assert last["corrections"] == {
+        "700000007": "Review possible correction (same day, order unknown) · 2026-01-02 · AdoptIQ [A107]"
+    }
+    literal, _ = explore([rows[6]], '"False alarm on VPN drops"')
+    assert literal["choices"] == ["SR 700000007"]
+
+
+def test_certificate_expiry_stays_with_its_subject():
+    sample = json.loads(
+        (Path(__file__).parent / "fixtures/history_certificate_expiry.json").read_text()
+    )
+    topic = "expired SSL cert on internal site"
+    rows = [
+        case(i, note)
+        for i, note in enumerate(sample["incidents"] + sample["controls"], 1)
+    ]
+    result = run_js(
+        """
+const report={cases:data.rows};
+const first=historyAnswer(report,"find "+data.topic,"");
+const page=first.openRelated();
+const last=page.page.pageAt(6);
+console.log(JSON.stringify([first,page,last]));
+""",
+        {"rows": rows, "topic": topic},
+    )
+    first, page, last = result
+    assert not first["choices"] and not first["citations"]
+    assert first["explore"] == "Certificates · Expired"
+    assert not page["next"] and not last["next"]
+    assert set(page["choices"] + last["choices"]) == {
+        f"SR {700000000 + i}" for i in (1, 2, 3, 4, 7, 8, 9, 10)
+    }
+    assert "HTTPS cert expired yesterday" in str(page["citations"] + last["citations"])
+    assert not explore(rows[len(sample["incidents"]) :], topic)[1]
+    literal, related = explore(
+        [case(1, "No certificate expired")], "certificate expired"
+    )
+    assert literal["choices"] == ["SR 700000001"] and not related
+
+
+def test_certificate_ambiguous_query_and_unrelated_correction_are_not_leads():
+    row = case(1, "The HTTPS cert expired.")
+    row["observations"].append(
+        case(2, "Correction: certificate renewed, password expired", day=2)[
+            "observations"
+        ][0]
+    )
+    for q in (
+        "site certificate password expired",
+        "expired session certificate viewer",
+        "certificate renewal reminder expired",
+        "HTTPS cert expiry next month",
+    ):
+        assert not explore([row], q)[1]
+    _, hit = explore([row], "expired SSL cert on internal site")
+    assert "corrections" not in hit
+    row["observations"][1]["problem"] = (
+        "Correction: HTTPS cert expired was a false alarm"
+    )
+    assert explore([row], "expired SSL cert on internal site")[1]["corrections"]
+
+
+def test_call_disconnects_exclude_unrelated_drops_and_keep_explicit_selection():
+    sample = json.loads(
+        (Path(__file__).parent / "fixtures/history_call_disconnect.json").read_text()
+    )
+    notes = sample["incidents"] + sample["controls"] + sample["challenge"]
+    rows = [case(i, note) for i, note in enumerate(notes, 1)]
+    topic = "cloud telephony disconnects"
+    first, page, last = run_js(
+        """
+const first=historyAnswer({cases:data.rows},"find "+data.topic,"");
+const page=first.openRelated();
+console.log(JSON.stringify([first,page,page.page.pageAt(6)]));
+""",
+        {"rows": rows, "topic": topic},
+    )
+    assert first["explore"] == "Calling · Disconnects" and not first["choices"]
+    assert not page["next"] and not last["next"]
+    assert set(page["choices"] + last["choices"]) == {
+        f"SR {700000000 + i}" for i in (1, 2, 4, 5, 7, 8, 9, 10, 11, 12)
+    }
+    assert "Caller got cut off during transfer" in str(
+        page["citations"] + last["citations"]
+    )
+    assert not explore(rows[len(sample["incidents"]) :], topic)[1]
+    literal, related = explore([case(1, "Call volume dropped by half")], "call dropped")
+    assert literal["choices"] == ["SR 700000001"] and not related
+
+
+def test_call_disconnect_query_guard_and_correction_scope():
+    row = case(1, "Voice calls dropped after transfer")
+    for query in (
+        "call volume dropped",
+        "API call disconnected",
+        "caller was cut off mid sentence",
+        "dropped call template",
+        "call dropped packets",
+    ):
+        assert not explore([row], query)[1]
+    row["observations"].append(
+        case(2, "Correction: dropped packets during call", day=2)["observations"][0]
+    )
+    topic = "cloud telephony disconnects"
+    assert "corrections" not in explore([row], topic)[1]
+    row["observations"][1]["problem"] = (
+        "Correction: caller was cut off during transfer was a false alarm"
+    )
+    assert explore([row], topic)[1]["corrections"]
+
+
+def test_call_audio_requires_a_speech_cue_and_preserves_local_selection():
+    sample = json.loads(
+        (Path(__file__).parent / "fixtures/history_call_audio.json").read_text()
+    )
+    notes = sample["incidents"] + sample["controls"] + sample["challenge"]
+    rows = [case(i, note) for i, note in enumerate(notes, 1)]
+    topic = "telephony one way audio"
+    first, page, last = run_js(
+        """
+const first=historyAnswer({cases:data.rows},"find "+data.topic,"");
+const page=first.openRelated();
+console.log(JSON.stringify([first,page,page.page.pageAt(6)]));
+""",
+        {"rows": rows, "topic": topic},
+    )
+    assert first["explore"] == "Calling · Audio loss" and not first["choices"]
+    assert not page["next"] and not last["next"]
+    assert set(page["choices"] + last["choices"]) == {
+        f"SR {700000000 + i}" for i in (1, 3, 5, 6, 9, 10, 11, 12)
+    }
+    assert "Caller cannot hear the agent after transfer" in str(
+        page["citations"] + last["citations"]
+    )
+    assert not explore(rows[len(sample["incidents"]) :], topic)[1]
+    literal, related = explore(
+        [case(1, "Caller cannot hear the ringtone")], "caller cannot hear"
+    )
+    assert literal["choices"] == ["SR 700000001"] and not related
+
+
+def test_call_audio_query_correction_and_connection_boundaries():
+    row = case(1, "Voice drops out mid-sentence on outbound calls.")
+    for query in (
+        "caller cannot hear the agent notification",
+        "call recording audio loss",
+        "caller cannot hear the doorbell",
+        "telephony disconnects",
+    ):
+        assert not explore([row], query)[1]
+    assert not explore(
+        [case(2, "Voice drops out and the call disconnects.")],
+        "telephony one way audio",
+    )[1]
+    row["observations"].append(
+        case(2, "Correction: caller cannot hear the ringtone", day=2)["observations"][0]
+    )
+    topic = "telephony one way audio"
+    assert "corrections" not in explore([row], topic)[1]
+    row["observations"][1]["problem"] = "Correction: call audio loss was a false alarm"
+    assert explore([row], topic)[1]["corrections"]
+
+
+def test_transfer_context_is_an_annotation_only_on_the_chosen_incident():
+    sample = json.loads(
+        (Path(__file__).parent / "fixtures/history_call_transfer.json").read_text()
+    )
+    notes = sample["yes"] + sample["no"]
+    rows = [case(i, note) for i, note in enumerate(notes, 1)]
+    result = run_js(
+        """
+const pages=q=>{
+  const first=historyAnswer({cases:data},"find telephony audio loss"+q,"");
+  const all=[];
+  let result=first.openRelated();
+  while(result){
+    all.push(result);
+    result=result.page?.pageAt(result.page.start+6);
+  }
+  return all;
+};
+console.log(JSON.stringify([pages(""),pages(" after warm transfer")]));
+""",
+        rows,
+    )
+    unqualified, pages = result
+    assert len(pages) == len(unqualified) == 4
+    refs = {}
+    for plain, page in zip(unqualified, pages, strict=True):
+        assert (
+            "transferRefs" not in plain
+            and "Transfer was not required" not in plain["text"]
+        )
+        assert (
+            page["choices"] == plain["choices"]
+            and page["citations"] == plain["citations"]
+        )
+        assert not page["next"] and "Transfer was not required" in page["leadScope"]
+        assert "warm" not in page["leadScope"]
+        assert all("SR " + sr in page["choices"] for sr in page["transferRefs"])
+        refs.update(page["transferRefs"])
+    assert set(refs) == {str(700000000 + i) for i in range(1, 7)}
+
+
+def test_transfer_hint_does_not_borrow_from_another_passage_or_tentative_cause():
+    rows = [
+        case(
+            1, "Call disconnected on hold. After warm transfer the account was checked."
+        ),
+        case(2, "Call disconnected during transfer"),
+        case(3, "Call disconnected", impact="After warm transfer"),
+        case(4, "Call disconnected, suspected cause: routing after warm transfer"),
+    ]
+    row = case(5, "Call disconnected during warm transfer")
+    row["observations"].append(
+        case(6, "Call disconnected on hold", day=2)["observations"][0]
+    )
+    first, result = explore(rows + [row], "cloud telephony disconnects after transfer")
+    assert not first["citations"] and "without a transfer" in first["text"]
+    assert result["transferRefs"] == {
+        "700000002": "Transfer timing wording · 2026-01-01 · AdoptIQ [A2]"
+    }
+    assert len(result["choices"]) == 5 and "Cause unverified" in result["text"]
+
+
+def test_related_reference_is_page_scoped_and_tracks_the_matching_field():
+    rows = [
+        case(i, "Private fictional detail", impact="VPN dropped in transit")
+        for i in range(1, 8)
+    ]
+    rows[0]["observations"].append(
+        dict(case(20, "Later note", day=3)["observations"][0], source="TACTrack")
+    )
+    first, page, last = run_js(
+        """
+const first=historyAnswer({cases:data,stale:["AdoptIQ"]},"find remote access keeps disconnecting","");
+const page=first.openRelated();
+console.log(JSON.stringify([first,page,page.page.pageAt(6)]));
+""",
+        rows,
+    )
+    assert "matchRefs" not in first
+    for result in page, last:
+        assert set(result["matchRefs"]) == {sr[3:] for sr in result["choices"]}
+        assert "Private fictional detail" not in str(result["matchRefs"])
+        assert "remote access" not in str(result["matchRefs"])
+        assert "VPN dropped" not in str(result["matchRefs"])
+    assert (
+        page["matchRefs"]["700000001"]
+        == "Matched impact · AdoptIQ [A1] · 2026-01-01 · Stale source"
+    )
+    assert "Newer evidence available" in page["text"]

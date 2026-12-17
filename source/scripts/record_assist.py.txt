@@ -220,6 +220,42 @@ def report(data, phase, text, known, links, demo):
     }
 
 
+def runtime_summary(root):
+    """Return only categories, never the interpreter or host paths."""
+    import os
+    import sys
+    from pathlib import Path
+
+    machine = os.uname().machine if hasattr(os, "uname") else ""
+    arch = machine if machine in {"arm64", "aarch64", "x86_64", "amd64"} else "other architecture"
+    expected = root / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+    source = "project environment" if Path(sys.executable).parent == expected else "other interpreter"
+    return f"Python {sys.version_info.major}.{sys.version_info.minor} · {source} · {arch}. Node version untested."
+
+
+def browser_hint():
+    import os
+    import sys
+    from pathlib import Path
+
+    override = os.getenv("CHROME_PATH")
+    details = []
+    if override:
+        try:
+            found = Path(override).is_file() and os.access(override, os.X_OK)
+        except (OSError, ValueError):
+            found = False
+        details.append("Rehearsal override " + ("found." if found else "missing or not executable."))
+        details.append("Work mode ignores CHROME_PATH.")
+    if sys.platform == "darwin":
+        path = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        details.append("Standard Mac Chrome " + (
+            "found." if path.is_file() and os.access(path, os.X_OK)
+            else "not detected. Check the approved installation before work mode."
+        ))
+    return " ".join(details) or "Default browser selection untested."
+
+
 def readiness(modes):
     """Inspect local requirements without opening the profile, network or subprocesses."""
     import json
@@ -228,7 +264,10 @@ def readiness(modes):
     import sys
 
     from scripts import browser_transport
-    from scripts.browser_profile import PACKAGE
+    from scripts.browser_profile import PACKAGE, node_command
+
+    node = node_command(browser_transport.root)
+    source = "PATH" if node == "node" else "bundled"
 
     manifest = (
         browser_transport.root / "node_modules" / "@playwright" / "mcp" / "package.json"
@@ -241,6 +280,8 @@ def readiness(modes):
     except (OSError, KeyError, TypeError, ValueError):
         pinned = False
     return {
+        "runtime": runtime_summary(browser_transport.root),
+        "browser_hint": browser_hint(),
         "mode": "sandbox"
         if "plan" in modes
         else "read"
@@ -249,7 +290,7 @@ def readiness(modes):
         "checks": {
             "Python 3.11+": sys.version_info >= (3, 11),
             "POSIX profile lock": os.name == "posix",
-            "Node on PATH": shutil.which("node") is not None,
+            f"Node executable ({source})": shutil.which(node) is not None,
             "Pinned local Playwright MCP": pinned,
             "Guided server only": "consoleiq-browser" in browser_transport.specs
             and "playwright-browser" not in browser_transport.specs,

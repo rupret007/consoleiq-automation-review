@@ -85,17 +85,17 @@ def subset(row, keys):
 
 
 def pulse_ready(s):
-    states = list(kit.state_map(s.entries()).values())
+    require(not s.entries(), "Start a separate Customer Pulse run with fresh evidence.")
+    s.review.assert_fresh()
+    packet = kit.load_json(s.review.paths[0])["customer_evidence_packet"]
+    context = packet["account_context"]
     require(
-        states
-        and all(
-            v["account"] == s.account
-            and v["state"] == "checked"
-            and v["kind"] != "pulse"
-            for v in states
-        )
-        and any(v["kind"] in {"plan", "barrier", "plan_update"} for v in states),
-        "Check all earlier work first. Only one permanent pulse per run.",
+        context["account_name"] == s.account
+        and context["account_id"] == s.aid
+        and packet["coverage"]["truncated"] is False
+        and s.review.base["account"] == s.account
+        and s.review.base["account_id"] == s.aid,
+        "Verify the evidence and baseline for this account before drafting a pulse.",
     )
 
 
@@ -129,6 +129,75 @@ def command(kind, account, aid, data):
         f"Please update Action Plan [ID: {rid}]:\n- Status: {after['status']}\n"
         f"{extra}- Target Date: {after['target_date']}\n- Description: {after['description']}"
     )
+
+
+def _comparison(text):
+    """Only for stopping possible collisions. Never supplies a write or lookup value."""
+    return " ".join(text.split()).casefold()
+
+
+def _case_key(text):
+    return re.sub(r"^sr[\s:#-]*(?=[0-9]{9}$)", "", _comparison(text))
+
+
+def _check_pulse(base, after, period):
+    product = after["product"]
+    for row in base["pulses"]:
+        if _comparison(row["product"]) == _comparison(product) and _comparison(
+            row["period"]
+        ) == _comparison(period):
+            check(
+                row["product"] == product and row["period"] == period,
+                "Verify the exact prior pulse product and period before proceeding.",
+            )
+    if after["color"] == "Green":
+        for row in base["barriers"]:
+            check(
+                row.get("product")
+                and row.get("status") in ("Open", "Resolved")
+                and (
+                    row["status"] != "Open"
+                    or _comparison(row["product"]) != _comparison(product)
+                ),
+                "Green requires confirmed stable production and no open barrier for this product.",
+            )
+
+
+def _check_barrier(review, refs, title, product, reason):
+    cases = {r["sr_number"]: r for r in review.check["cases"]}
+    check(
+        len(cases) == len(review.check["cases"]) and all(sr in cases for sr in refs),
+        "Check missing or duplicate case references before creating a barrier.",
+    )
+    defects = {_comparison(d) for sr in refs for d in cases[sr]["defect_ids"]}
+    check(
+        not any(cases[sr]["closed_date"] for sr in refs),
+        "Review closed cases separately.",
+    )
+    for b in review.base["barriers"]:
+        check(
+            b.get("status") in {"Resolved", "Open"}
+            and isinstance(b.get("defect_ids"), list)
+            and b.get("product")
+            and b.get("reason")
+            and b.get("title"),
+            "Check the existing barrier details and defect list first.",
+        )
+        if b.get("status") == "Resolved":
+            continue
+        check(
+            not (
+                set(refs) & {_case_key(sr) for sr in b["sr_numbers"]}
+                or _comparison(title) == _comparison(b["title"])
+                or (
+                    _comparison(b["product"]) == _comparison(product)
+                    and _comparison(b["reason"]) == _comparison(reason)
+                )
+                or defects.intersection(_comparison(d) for d in b["defect_ids"])
+            ),
+            "An existing barrier may cover this case, defect or capability. Inspect it first.",
+        )
+    return cases
 
 
 def build(s, kind, form):
@@ -170,27 +239,8 @@ def build(s, kind, form):
             "Verify prior pulse products and periods first.",
         )
         if after["color"] == "Green":
-            check(
-                not any(
-                    x["kind"] == "barrier"
-                    and kit.find_message(s.run, k)["gated"]["after"]["product"]
-                    == after["product"]
-                    for k, x in kit.state_map(s.entries()).items()
-                ),
-                "New open barrier. Review pulse health.",
-            )
-            check(
-                form.get("stable") is True
-                and all(
-                    b.get("product") and b.get("status") in ("Open", "Resolved")
-                    for b in base["barriers"]
-                )
-                and not any(
-                    b.get("product") == after["product"] and b.get("status") == "Open"
-                    for b in base["barriers"]
-                ),
-                "Green requires confirmed stable production and no open barrier for this product.",
-            )
+            check(form.get("stable") is True, "Green requires confirmed stable production.")
+        _check_pulse(base, after, period)
         prior = [
             p
             for p in base["pulses"]
@@ -227,7 +277,8 @@ def build(s, kind, form):
             step
             and product in base["owned_products"]
             and form.get("blocked") is True
-            and not c["already_covered"],
+            and not c["already_covered"]
+            and not c.get("existing_barrier_id"),
             "Confirm a blocked workflow, a supported reason and an uncovered candidate.",
         )
         title = field(c["title"])
@@ -240,32 +291,7 @@ def build(s, kind, form):
             "Match the product named in this issue.",
         )
         check(refs, "Use manual review for a candidate without a linked case.")
-        cases = {r["sr_number"]: r for r in s.review.check["cases"]}
-        defects = {d.casefold() for sr in refs for d in cases[sr]["defect_ids"]}
-        check(
-            not any(cases[sr]["closed_date"] for sr in refs),
-            "Review closed cases separately.",
-        )
-        for b in base["barriers"]:
-            check(
-                b.get("status") in {"Resolved", "Open"}
-                and isinstance(b.get("defect_ids"), list)
-                and b.get("product")
-                and b.get("reason")
-                and b.get("title"),
-                "Check the existing barrier details and defect list first.",
-            )
-            if b.get("status") == "Resolved":
-                continue
-            check(
-                not (
-                    set(refs) & set(b["sr_numbers"])
-                    or title.casefold() == b["title"].casefold()
-                    or (b["product"] == product and b["reason"] == reason)
-                    or defects.intersection(d.casefold() for d in b["defect_ids"])
-                ),
-                "An existing barrier may cover this case, defect or capability. Inspect it first.",
-            )
+        cases = _check_barrier(s.review, refs, title, product, reason)
         raw = {
             "id": "B1",
             "title": title,
@@ -648,51 +674,24 @@ class RecordFlow:
         require(s.text == text, "Review changed.")
         if kind == "pulse":
             pulse_ready(s)
-            a = d["after"]
-            s.kit(
-                "pulse",
-                "--window-start",
-                s.ws,
-                "--window-end",
-                s.we,
-                "--account",
-                s.account,
-                "--rating",
-                a["color"],
-                "--product",
-                a["product"],
-                "--category",
-                a["category"],
-                "--comment-file",
-                s.private_file(a["comment"]),
-                "--governed-prompt",
-                s.private_file(text),
-                "--ack-permanent",
-                s.account,
-            )
+            mid = f"PULSE@{kit.acct_key(s.account)}@{s.ws}@{s.we}"
             path = kit.pulse_path(s.run, s.account, s.ws, s.we)
-            msg = kit.load_json(path)["messages"][0]
+            gated = d["after"]
+            require(kit.clean_ok(text), "Review the permanent pulse text.")
         else:
             mid = f"Record-{kind}@{kit.acct_key(s.account)}@{s.ws}@{s.we}"
-            msg = kit._message(
-                1,
-                mid,
-                kind,
-                s.account,
-                s.ws,
-                text,
-                {**d, "record_id": d["target"].get("record_id", "")},
-            )
             path = s.run / "messages" / f"record-{kind}.json"
-            kit.write_json_new(
-                path,
-                {
-                    "account": s.account,
-                    "window_start": s.ws,
-                    "window_end": s.we,
-                    "messages": [msg],
-                },
-            )
+            gated = {**d, "record_id": d["target"].get("record_id", "")}
+        msg = kit._message(1, mid, kind, s.account, s.ws, text, gated)
+        kit.write_json_new(
+            path,
+            {
+                "account": s.account,
+                "window_start": s.ws,
+                "window_end": s.we,
+                "messages": [msg],
+            },
+        )
         kit.write_json_new(s.run / f"review-{kind}.json", d)
         s.kit("ledger", "stage", "--messages", path)
         s.mid, s.msg = msg["id"], msg
@@ -728,65 +727,43 @@ class RecordFlow:
         return cur
 
     def load(self, mid, tip):
-        from scripts.cockpit_plan import PlanReview, verify_review
+        from scripts.cockpit_plan import PlanReview
 
         s = self.s
         require(s.tip() == tip, "Refresh this run.")
         s.mid = mid
         s.msg = kit.find_message(s.run, mid)
-        cur = kit.state_map(s.entries())[mid]
-        if s.operation == "pulse":
+        self.data = kit.load_json(s.run / f"review-{self.kind}.json")
+        cur = self.validate()
+        s.ws, s.we = self.data["ws"], self.data["we"]
+        if s.mode == "reconcile":
             require(
-                s.mode == "plan" and cur["state"] == "checked",
-                "Choose checked work first.",
+                cur["state"]
+                in ("sent_unconfirmed", "confirmed_unlinked", "unclear", "linked"),
+                "No pending record.",
             )
-            pulse_ready(s)
+            rows = [e for e in s.entries() if e.get("id") == mid]
             require(
-                mid.startswith(("Record-", "CockpitPlan@"))
-                and s.msg
-                and kit.sha256_text(s.msg["text"]) == cur["exact_sha"],
-                "Start from a checked cockpit record.",
+                time.time() - datetime.fromisoformat(rows[-1]["at"]).timestamp()
+                >= 45,
+                "Wait 45 seconds before recovery.",
             )
-            s.ws, s.we = mid.split("@")[-2:]
-        else:
-            self.data = kit.load_json(s.run / f"review-{self.kind}.json")
-            cur = self.validate()
-            s.ws, s.we = self.data["ws"], self.data["we"]
-            if s.mode == "reconcile":
-                require(
-                    cur["state"]
-                    in ("sent_unconfirmed", "confirmed_unlinked", "unclear", "linked"),
-                    "No pending record.",
+            if cur["state"] == "sent_unconfirmed":
+                self.attempted = self.confirmation_attempted()
+            ids = {
+                e["note"].split()[-1]
+                for e in rows
+                if e["note"].startswith(
+                    ("Record receipt aGte", "Record receipt aICe")
                 )
-                rows = [e for e in s.entries() if e.get("id") == mid]
-                require(
-                    time.time() - datetime.fromisoformat(rows[-1]["at"]).timestamp()
-                    >= 45,
-                    "Wait 45 seconds before recovery.",
-                )
-                if cur["state"] == "sent_unconfirmed":
-                    self.attempted = self.confirmation_attempted()
-                ids = {
-                    e["note"].split()[-1]
-                    for e in rows
-                    if e["note"].startswith(
-                        ("Record receipt aGte", "Record receipt aICe")
-                    )
-                }
-                if cur["record_id"]:
-                    ids.add(cur["record_id"])
-                require(len(ids) <= 1, UNCERTAIN)
-                self.known = next(iter(ids), "")
-                return
-            require(cur["state"] == "staged", "Only unsent records can start.")
+            }
+            if cur["record_id"]:
+                ids.add(cur["record_id"])
+            require(len(ids) <= 1, UNCERTAIN)
+            self.known = next(iter(ids), "")
+            return
+        require(cur["state"] == "staged", "Only unsent records can start.")
         s.review = PlanReview(s.run, s.account, s.aid, s.ws, s.we)
-        if s.operation == "pulse":
-            if mid.startswith("CockpitPlan@"):
-                verify_review(s.run, s.msg, s.account, s.aid)
-            else:
-                original = RecordFlow(s, cur["kind"])
-                original.data = kit.load_json(s.run / f"review-{cur['kind']}.json")
-                original.fresh()
         require(
             kit.load_json(s.review.paths[0])["customer_evidence_packet"][
                 "account_context"
@@ -815,11 +792,9 @@ class RecordFlow:
         if not self.data:
             return self.draft()
         if s.mode == "reconcile":
-            return s.stage(
-                "record_lookup", "write", read_request(self.data), fresh=True
-            )
+            return s.offer("paste_record_lookup", read_request(self.data))
         self.fresh()
-        return s.stage("record_preflight", "write", read_request(self.data), fresh=True)
+        return s.offer("paste_record_preflight", read_request(self.data))
 
     def fresh(self):
         s = self.s
@@ -830,6 +805,24 @@ class RecordFlow:
             "Evidence, baseline or submission day changed. Review again.",
         )
 
+        # Recheck unsent drafts saved by earlier builds. Reconciliation remains read-only.
+        try:
+            if self.kind == "pulse":
+                _check_pulse(
+                    s.review.base, self.data["after"], self.data["target"]["period"]
+                )
+            elif self.kind == "barrier":
+                after = self.data["after"]
+                _check_barrier(
+                    s.review,
+                    self.data["gated"]["sr_numbers"],
+                    after["title"],
+                    after["product"],
+                    after["reason"],
+                )
+        except ReviewError as exc:
+            raise Stop(str(exc)) from exc
+
     def advance(self, args):
         s = self.s
         phase = s.phase
@@ -839,8 +832,7 @@ class RecordFlow:
                 source_digest(s.review.paths) == s.review.source,
                 "Evidence or baseline changed.",
             )
-            if self.kind != "pulse":
-                s.review.assert_fresh()
+            s.review.assert_fresh()
             try:
                 self.data = build(s, self.kind, args.get("decision"))
             except ReviewError as exc:
@@ -855,12 +847,22 @@ class RecordFlow:
                 source_digest(s.review.paths) == s.review.source,
                 "Evidence or baseline changed.",
             )
-            if self.kind != "pulse":
-                s.review.assert_fresh()
+            s.review.assert_fresh()
             return self.draft() if args.get("edit") else self.persist()
         if phase == "record_staged":
             return self.resume()
         d = self.data
+        if phase in ("paste_record_preflight", "paste_record_lookup"):
+            if phase == "paste_record_preflight":
+                require(s.mode != "reconcile", UNCERTAIN)
+                self.fresh()
+            else:
+                self.validate()
+            require(
+                s.text == read_request(d) and time.monotonic() < s.expires,
+                "Read request changed or expired. Inspect the run.",
+            )
+            return s.stage(phase.removeprefix("paste_"), "write", s.text, fresh=True)
         s.tab.select("write")
         require(
             s.tab.probe() == s.expected, "Assistant changed. Inspect before proceeding."
@@ -873,16 +875,40 @@ class RecordFlow:
             phase
             in {
                 "record_preflight",
+                "paste_record_request",
                 "record_request",
                 "record_preview",
+                "record_send_confirmation",
                 "record_lookup",
             },
             UNCERTAIN,
         )
-        if phase != "record_lookup":
+        if phase == "record_lookup":
+            self.validate()
+        else:
+            require(s.mode != "reconcile", UNCERTAIN)
             self.fresh()
+        require(
+            s.tip() == s.bound_tip and time.monotonic() < s.expires,
+            "Approval expired or ledger changed. Review the run.",
+        )
+        if phase == "paste_record_request":
+            prior_turn = s.expected
+            require(s.text == s.msg["text"] and prior_turn["text"] == "", UNCERTAIN)
+            typed = s.tab.prepare("write", s.text)
+            require(
+                typed == {**prior_turn, "text": s.text}
+                and s.tip() == s.bound_tip and time.monotonic() < s.expires,
+                "Preflight conversation changed before paste. Inspect the draft.",
+            )
+            s.expected = typed
+            s.move("pasted", "--readback", s.private_file(typed["text"]))
+            offer = s.offer("record_request", s.text, detail=prior_turn["turns"][-1][0])
+            return {**offer, "comparison": d}
+        if phase in ("record_preflight", "record_lookup"):
+            require(s.text == s.expected["text"] == read_request(d), UNCERTAIN)
         if phase == "record_request":
-            require(s.expected["text"] == s.msg["text"], UNCERTAIN)
+            require(s.text == s.expected["text"] == s.msg["text"], UNCERTAIN)
             s.move(
                 "sent_unconfirmed",
                 "--approved-account",
@@ -891,8 +917,25 @@ class RecordFlow:
                 s.private_file(s.expected["text"]),
             )
         if phase == "record_preview":
+            require(s.text == "confirm" and s.expected["text"] == "", UNCERTAIN)
+            self.preview_hash = digest(s.expected)
             typed = s.tab.prepare("write", "confirm")
-            require(typed == {**s.expected, "text": "confirm"}, UNCERTAIN)
+            require(
+                typed == {**s.expected, "text": "confirm"}
+                and s.tip() == s.bound_tip and time.monotonic() < s.expires,
+                UNCERTAIN,
+            )
+            s.expected = typed
+            offer = s.offer(
+                "record_send_confirmation", "confirm", detail=typed["turns"][-1][0]
+            )
+            return {**offer, "comparison": d}
+        if phase == "record_send_confirmation":
+            require(
+                s.text == s.expected["text"] == "confirm"
+                and digest({**s.expected, "text": ""}) == self.preview_hash,
+                UNCERTAIN,
+            )
             require(
                 s.tip() == s.bound_tip and time.monotonic() < s.expires,
                 "Approval expired or ledger changed before confirmation.",
@@ -906,11 +949,13 @@ class RecordFlow:
                     "sequence": s.seq,
                     "tip": s.bound_tip,
                     "command": kit.sha256_text(s.msg["text"]),
-                    "preview": digest(s.expected),
+                    "preview": self.preview_hash,
                     "at": datetime.now().astimezone().isoformat(),
                 },
             )
-            s.expected = typed
+            # The existing receipt parser and assisted diagnostics name this reply
+            # after the preview it commits. Only the separate send turn reaches it.
+            phase = "record_preview"
         require(
             time.monotonic() < s.expires,
             "Approval expired before dispatch. Review the run.",
@@ -923,14 +968,7 @@ class RecordFlow:
         except Stop:
             return self.assist(phase, reply, links)
         if phase == "record_preflight":
-            prior_turn = s.expected
-            offer = s.stage("record_request", "write", s.msg["text"], detail=reply)
-            require(
-                s.expected == {**prior_turn, "text": s.msg["text"]},
-                "Preflight conversation changed before paste. Inspect the draft.",
-            )
-            s.move("pasted", "--readback", s.private_file(s.expected["text"]))
-            s.bound_tip = s.tip()
+            offer = s.offer("paste_record_request", s.msg["text"], detail=reply)
             return {**offer, "comparison": d}
         if phase == "record_request":
             return {**s.offer("record_preview", "confirm", detail=reply), "comparison": d}
@@ -940,7 +978,7 @@ class RecordFlow:
                 "--note",
                 "Record receipt " + (self.known or "pulse"),
             )
-            return s.stage("record_lookup", "write", read_request(d), fresh=True)
+            return s.offer("paste_record_lookup", read_request(d))
         if not self.attempted:
             return self.assist(phase, reply, links)
         self.proof = kit.sha256_text(reply)
@@ -951,8 +989,6 @@ class RecordFlow:
                 detail=reply,
             ),
             "comparison": d,
-            "next_pulse": self.kind in ("plan_update", "barrier")
-            and s.mode != "reconcile",
         }
 
     def check_response(self, phase, reply):
@@ -1046,9 +1082,7 @@ class RecordFlow:
         kit.write_json_new(s.run / f"observation-{s.sid}-{s.seq}.json", note)
         if self.retry_allowed and result == "match" and form.get("read_again") is True:
             self.rechecked = True
-            return s.stage(
-                "record_lookup", "write", read_request(self.data), fresh=True
-            )
+            return s.offer("paste_record_lookup", read_request(self.data))
         return s.offer(
             "manual_review",
             "Manual observation recorded locally. No ledger status changed. Inspect unresolved entries before continuing.",
@@ -1079,14 +1113,6 @@ class RecordFlow:
             s.move("linked", *flags, "--note", "Lookup " + self.proof)
         s.move("checked", "--note", "Reviewed lookup " + self.proof)
         s.kit("ledger", "verify")
-        if (
-            args.get("next_pulse") is True
-            and self.kind in ("plan_update", "barrier")
-            and s.mode != "reconcile"
-        ):
-            pulse_ready(s)
-            s.flow = RecordFlow(s, "pulse")
-            return s.flow.draft()
         return s.offer(
             "complete",
             LABEL[self.kind] + " · checked",

@@ -1,0 +1,226 @@
+"""Fictional keys and disposable paths. Never sign production material."""
+
+import os
+import shutil
+from unittest.mock import Mock
+
+import pytest
+import test_release_check as checks
+
+ed = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.ed25519")
+from cryptography.exceptions import InvalidSignature
+from test_managed_restart import publish
+
+from scripts import delivery as d
+from scripts import portable_start
+
+feed = checks.feed
+
+
+def sign(package, key):
+    (package / d.SIGNATURE).write_bytes(key.sign((package / d.REQUEST).read_bytes()))
+
+
+def fake_builder(kit, python_root, public_key, channel):
+    payload = kit / "payload"
+    (kit / "releases").mkdir(parents=True)
+    exe = d.m._python(payload / "runtime")
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"fictional interpreter")
+    (kit / "start.py").write_bytes(b"raise AssertionError")
+    (kit / ("ConsoleIQ.cmd" if os.name == "nt" else "ConsoleIQ.command")).write_bytes(
+        b"launcher"
+    )
+    (payload / "kit.json").write_bytes(
+        d.rc.canonical(
+            {
+                "public_key": public_key,
+                "channel": channel,
+                "locks": {
+                    k: d.rc.digest(k.encode()) for k in ("uv.lock", "package-lock.json")
+                },
+            }
+        )
+    )
+    (kit / "payload.sha256").write_text(portable_start.fingerprint(payload))
+
+
+@pytest.fixture
+def setup(feed, tmp_path, monkeypatch):
+    monkeypatch.setattr(d.build_portable, "build", fake_builder)
+    key = ed.Ed25519PrivateKey.generate()
+
+    def create(seq=1, name="delivery"):
+        r = d.Delivery(feed.pub, key.public_key().public_bytes_raw(), "stable", seq)
+        package = tmp_path.resolve() / name
+        digest = r.prepare(package, None, feed.root)
+        assert digest == d.rc.digest((package / d.REQUEST).read_bytes())
+        sign(package, key)
+        return r, package
+
+    return create, key, tmp_path.resolve() / "store"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "launcher",
+        "interpreter",
+        "extra",
+        "missing",
+        "signature",
+        "feed",
+        "request",
+        "scope",
+        "key",
+        "link",
+        "expired",
+    ],
+)
+def test_tamper(feed, setup, failure, monkeypatch):
+    create, key, store = setup
+    r, p = create()
+    kit = p / "kit"
+    if failure == "launcher":
+        (kit / "start.py").write_bytes(b"tamper")
+    elif failure == "interpreter":
+        d.m._python(kit / "payload/runtime").write_bytes(b"damaged")
+        (kit / "payload.sha256").write_text(portable_start.fingerprint(kit / "payload"))
+    elif failure == "extra":
+        (kit / "extra").write_bytes(b"x")
+    elif failure == "missing":
+        (kit / "start.py").unlink()
+    elif failure == "signature":
+        sign(p, feed.key)
+    elif failure == "feed":
+        (kit / "releases" / r.slot / "latest.json").write_bytes(b"{}")
+    elif failure == "request":
+        (p / d.REQUEST).write_bytes(b"other")
+    elif failure == "scope":
+        r.sequence += 1
+    elif failure == "key":
+        r.app_key = key.public_key().public_bytes_raw()
+    elif failure == "link":
+        os.link(kit / "start.py", kit / "alias")
+    else:
+        from datetime import date
+
+        monkeypatch.setattr(d.rc, "_today", lambda: date(2100, 1, 1))
+    with pytest.raises((InvalidSignature, d.rc.Refused, ValueError)):
+        r.stage(p, store)
+    assert not store.exists()
+
+
+def test_two_distinct_keys(feed):
+    with pytest.raises(d.rc.Refused):
+        d.Delivery(feed.pub, feed.pub, "stable", 1)
+
+
+def test_interruption_and_replay(feed, setup, monkeypatch):
+    create, _, store = setup
+    first, p = create()
+    old = first.stage(p, store)
+    path = store / first.slot / "selection.json"
+    saved = path.read_bytes()
+    feed.write(build=5)
+    second, q = create(2, "next")
+    with monkeypatch.context() as patch:
+        patch.setattr(d.m, "write", Mock(side_effect=OSError))
+        with pytest.raises(OSError):
+            second.stage(q, store)
+    assert saved == path.read_bytes()
+    new = second.stage(q, store)
+    assert new != old and old.is_dir() and new == second.stage(q, store)
+    with pytest.raises(d.rc.Refused, match="rollback"):
+        first.stage(p, store)
+    assert d.m.read(path)["sequence"] == 2
+    (new / "start.py").write_bytes(b"damaged")
+    with pytest.raises(d.rc.Refused):
+        second.stage(q, store)
+
+
+def test_changed_during_copy(setup, monkeypatch):
+    create, _, store = setup
+    r, p = create()
+    copy = shutil.copytree
+
+    def damaged(source, target, *args, **kw):
+        result = copy(source, target, *args, **kw)
+        if source == p:
+            (target / "kit/start.py").write_bytes(b"substituted")
+        return result
+
+    monkeypatch.setattr(d.shutil, "copytree", damaged)
+    with pytest.raises(d.rc.Refused):
+        r.stage(p, store)
+    assert not (store / r.slot / "selection.json").exists()
+
+
+@pytest.mark.skipif(
+    not os.getenv("CONSOLEIQ_TEST_PORTABLE"), reason="Requires native standalone Python"
+)
+def test_native_delivery(feed, tmp_path):
+    from pathlib import Path
+
+    publish(feed, tmp_path, 1)
+    key = ed.Ed25519PrivateKey.generate()
+    r = d.Delivery(feed.pub, key.public_key().public_bytes_raw(), "stable", 1)
+    package = tmp_path.resolve() / "pkg"
+    r.prepare(package, Path(os.environ["CONSOLEIQ_TEST_PORTABLE"]), feed.root)
+    sign(package, key)
+    target = r.stage(package, tmp_path.resolve() / "out")
+    assert (target / "start.py").is_file()
+    assert r.verify(target.parent)["build"] == 1
+
+
+def test_lost_receipt_cannot_lower_sequence(feed, setup):
+    create, _, store = setup
+    old, one = create()
+    old.stage(one, store)
+    feed.write(build=5)
+    new, two = create(2, "second")
+    original = new.stage(two, store)
+    receipt = store / new.slot / "selection.json"
+    receipt.unlink()
+    with pytest.raises(d.rc.Refused):
+        old.stage(one, store)
+    assert new.stage(two, store) == original
+    assert d.m.read(receipt)["sequence"] == 2
+
+
+def test_signed_wrong_domain_and_same_sequence_conflict(feed, setup):
+    create, key, store = setup
+    first, one = create()
+    first.stage(one, store)
+    feed.write(build=5)
+    second, two = create(1, "different")
+    with pytest.raises(d.rc.Refused, match="conflict"):
+        second.stage(two, store)
+    path = two / d.REQUEST
+    path.write_bytes(b"other" + path.read_bytes())
+    sign(two, key)
+    with pytest.raises(d.rc.Refused, match="domain"):
+        second.verify(two)
+
+
+def test_lock_prevents_parallel_publish(setup):
+    create, _, store = setup
+    r, p = create()
+    with d.m.exclusive(store / r.slot / "delivery.lock"), pytest.raises(OSError):
+        r.stage(p, store)
+    assert not (store / r.slot / "selection.json").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX path aliases")
+def test_aliases_and_special_modes(tmp_path):
+    item = tmp_path / "Tool"
+    item.write_text("a")
+    item.chmod(0o4755)
+    with pytest.raises(d.rc.Refused, match="mode"):
+        d.tree(tmp_path)
+    item.chmod(0o755)
+    other = tmp_path / "tool"
+    if not other.exists():
+        other.write_text("b")
+        with pytest.raises(d.rc.Refused, match="alias"):
+            d.tree(tmp_path)

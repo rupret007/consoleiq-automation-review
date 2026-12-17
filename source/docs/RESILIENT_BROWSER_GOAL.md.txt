@@ -1,6 +1,6 @@
 # Resilient browser automation and assisted verification
 
-Work from private main 21ff9b6. Enable an attended operator to distinguish a formatting difference from missing evidence or a conflicting save. Use the existing cockpit, dedicated profile, controller lease, exact composer comparison, typed approvals, and private ledger. Keep production disabled. No real requests or unattended writes.
+Work from private main earlier revision. Enable an attended operator to distinguish a formatting difference from missing evidence or a conflicting save. Use the existing cockpit, dedicated profile, controller lease, exact composer comparison, typed approvals, and private ledger. Keep production disabled. No real requests or unattended writes.
 
 ## Work sequence and acceptance
 

@@ -1,0 +1,62 @@
+"""Trusted kit entry point, launched by the bundled Python with -I -S -B."""
+
+import hashlib
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+
+
+def fingerprint(root):
+    """Detect damaged delivery before importing the application or its extensions."""
+    entries = {}
+    for path in [root, *root.rglob("*")]:
+        info = path.lstat()
+        if (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or path.is_symlink()
+        ):
+            raise ValueError("link")
+        if path.is_dir():
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("unexpected file")
+        with path.open("rb") as stream:
+            entries[path.relative_to(root).as_posix()] = hashlib.file_digest(
+                stream, "sha256"
+            ).hexdigest()
+    return hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
+
+
+def start():
+    root = Path(__file__).resolve().parent
+    payload = root / "payload"
+    runtime = payload / "runtime"
+    if fingerprint(payload) != (root / "payload.sha256").read_text().strip():
+        raise ValueError("integrity")
+    config = json.loads((payload / "kit.json").read_text())
+    site = runtime / ".venv" / config["site"]
+    sys.path[:0] = [str(payload / "supervisor"), str(site)]
+    for k in list(os.environ):
+        if k.upper().startswith(("NODE_", "PYTHON", "CONSOLEIQ_RELEASE_")):
+            del os.environ[k]
+    os.environ.update(
+        CONSOLEIQ_RELEASE_ROOT=str(root / "releases"),
+        CONSOLEIQ_RELEASE_KEY=config["public_key"],
+        CONSOLEIQ_RELEASE_CHANNEL=config["channel"],
+    )
+    from csconsole_myagent import managed
+
+    return managed.main(kit=dict(config, runtime=runtime))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(start())
+    except Exception:  # noqa: BLE001 - do not expose local paths
+        print(
+            "Offline kit damaged or incompatible. Keep installed versions and request a verified replacement.",
+            file=sys.stderr,
+        )
+        sys.exit(1)

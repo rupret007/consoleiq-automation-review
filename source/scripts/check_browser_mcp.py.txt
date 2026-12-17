@@ -1,0 +1,289 @@
+"""Exercise both configured MCP servers against fictional loopback pages only."""
+
+import html
+import json
+import os
+import sys
+import tempfile
+import threading
+from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root))
+from csconsole_myagent import cli, staging_store
+from csconsole_myagent.extract import extract_packets
+from scripts.browser_transport import server
+from scripts.real_run_kit import load_packet, myagent_write_instruction, run_check
+
+account = "BU - FICTIONAL CONTACT CENTER"
+sample = cli.sample_sync_packet(account)
+packet = sample["customer_evidence_packet"]
+packet["coverage"] = {
+    "interactions_read": len(packet["interactions"]),
+    "cases_read": len(packet["active_cases"]),
+    "truncated": False,
+}
+body = (
+    "Weekly evidence for "
+    + account
+    + ".\n"
+    + "```"
+    + "json\n"
+    + json.dumps(sample)
+    + "\n"
+    + "```"
+)
+
+
+class Page(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/myagent/chat":
+            content = f"""<h1>MyAgent</h1><textarea placeholder="Ask me anything."></textarea>
+        <button onclick="document.querySelector('article').hidden=false;this.disabled=true">Send message</button>
+        <details><summary>Reasoning</summary>Incomplete draft for another week</details>
+        <article hidden style="white-space:pre-wrap">{html.escape(body)}</article>"""
+        elif self.path in ["/circuit", "/wrong"]:
+            name = (
+                "Customer Success Assistant" if self.path == "/circuit" else "Team chat"
+            )
+            content = f"<h1>{name}</h1><textarea></textarea><button onclick=\"this.textContent='Sent'\">Send</button>"
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(content.encode())
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError("This diagnostic requires Python assertions.")
+    with (
+        tempfile.TemporaryDirectory() as home,
+        ThreadingHTTPServer(("127.0.0.1", 0), Page) as http,
+        patch.dict(
+            os.environ,
+            CS_CONSOLE_MCP_HOME=home,
+            CS_MCP_WRITE_ENABLED="0",
+            CSCONSOLE_ENABLE_MCP_WRITE="0",
+            UV_OFFLINE="1",
+            npm_config_offline="true",
+        ),
+    ):
+        threading.Thread(target=http.serve_forever, daemon=True).start()
+        base = "http://127.0.0.1:" + str(http.server_port)
+        options = ["--allowed-origins", base]
+        if os.getenv("CHROME_PATH"):
+            options.extend(["--executable-path", os.environ["CHROME_PATH"]])
+        with (
+            server("playwright-browser", options, home) as browser,
+            server("consoleiq-cli", [], home) as local,
+        ):
+
+            def evaluate(js):
+                text = browser(
+                    "browser_evaluate", function="()=>(" + js + ")", format="json"
+                )
+                return json.JSONDecoder().raw_decode(
+                    text.split("### Result")[-1].strip()
+                )[0]
+
+            def room(path, title):
+                return evaluate(
+                    '[location.href,document.querySelector("h1").innerText]'
+                ) == [base + path, title]
+
+            browser("browser_navigate", url=base + "/wrong")
+            browser("browser_tabs", action="new", url=base + "/myagent/chat")
+            assert room("/myagent/chat", "MyAgent")
+            request = (
+                "Read-only evidence for "
+                + account
+                + " from 2026-12-07 to 2026-12-11. Start with one sentence, then the fenced JSON packet."
+            )
+
+            def paste(text):
+                browser("browser_type", target="textarea", text=text, submit=False)
+                return evaluate('document.querySelector("textarea").value')
+
+            assert not myagent_write_instruction(request)
+            assert paste(request) == request
+            assert evaluate('document.querySelector("article").hidden')
+            browser("browser_click", target="button")
+            reply = evaluate(
+                'document.querySelector("article:not([hidden])").innerText'
+            )
+            assert reply == body
+            source = Path(home) / "reply.txt"
+            source.touch(mode=0o600)
+            source.write_text(reply, encoding="utf-8")
+            checked = run_check(
+                load_packet(source),
+                account=account,
+                window_start=date(2026, 12, 7),
+                window_end=date(2026, 12, 11),
+            )
+            assert checked["ok"], checked["errors"]
+            print(
+                "MyAgent local reply passed kit check",
+                checked["touch_count"],
+                checked["case_count"],
+            )
+            (parsed,) = extract_packets(reply)
+            staging_store.stage_evidence_packet(parsed, reply, offline=True)
+            prompt = json.loads(local("circuit_prompt", account=account))
+            sim = json.loads(local("simulate", account=account))
+            assert (
+                prompt["account_names"] == [account]
+                and not prompt["rejected"]
+                and sim["account_name"] == account
+            )
+            assert sim["ok"] and sim["records_checked"] == prompt["record_count"] > 0
+            print("Validated", sim["records_checked"], "records via consoleiq-cli")
+            browser("browser_tabs", action="select", index=0)
+
+            def verify_paste(value):
+                if not room("/circuit", "Customer Success Assistant"):
+                    return False
+                actual = paste(value)
+                if actual != prompt["prompt"]:
+                    paste("")
+                    return False
+                return True
+
+            text = prompt["prompt"]
+            assert not verify_paste(text)
+            assert evaluate('document.querySelector("textarea").value') == ""
+            browser("browser_navigate", url=base + "/circuit")
+            assert room("/circuit", "Customer Success Assistant")
+            # A stale agent selection can leave the URL unchanged.
+            evaluate('document.querySelector("h1").textContent="Team chat"')
+            assert not verify_paste(text)
+            assert evaluate('document.querySelector("textarea").value') == ""
+            browser("browser_navigate", url=base + "/circuit")
+            assert not verify_paste(text + " ")
+            assert evaluate('document.querySelector("textarea").value') == ""
+            assert verify_paste(text)
+            assert evaluate('document.querySelector("button").textContent') == "Send"
+            browser("browser_tabs", action="select", index=1)
+            assert (
+                room("/myagent/chat", "MyAgent")
+                and evaluate('document.querySelector("textarea").value') == request
+            )
+            print(
+                "PASS two tabs, correct destination, exact readback, changed text, no Circuit send"
+            )
+        http.shutdown()
+
+
+def check_rehearsal_setup():
+    """Use the same local prerequisites as the guided hosts, including bundled Node."""
+    from scripts.record_assist import readiness
+
+    checks = readiness(("rehearsal",))["checks"]
+    missing = [name for name, present in checks.items() if not present]
+    if missing:
+        raise SystemExit("Rehearsal setup incomplete. Check " + ", ".join(missing) + ".")
+
+
+def standalone():
+    """Exercise the real cockpit route with disposable data. Never accept run arguments."""
+    from http.client import HTTPConnection
+
+    check_rehearsal_setup()
+    with (
+        tempfile.TemporaryDirectory() as home,
+        patch.dict(
+            os.environ,
+            CS_CONSOLE_MCP_HOME=home,
+            CONSOLEIQ_BROWSER_MODE="",
+            CS_MCP_WRITE_ENABLED="0",
+            CSCONSOLE_ENABLE_MCP_WRITE="0",
+            UV_OFFLINE="1",
+            npm_config_offline="true",
+        ),
+    ):
+        from csconsole_myagent import local_app
+
+        with local_app.create_app_server(port=0, idle_seconds=0) as app:
+
+            def post(**args):
+                conn = HTTPConnection("127.0.0.1", app.server_port, timeout=120)
+                try:
+                    conn.request(
+                        "POST",
+                        "/api/runs/browser",
+                        json.dumps(args),
+                        {
+                            "Content-Type": "application/json",
+                            "X-CSConsole-Token": app.csrf_token,
+                        },
+                    )
+                    response = conn.getresponse()
+                    data = json.load(response)
+                    if response.status != 200 or not data.get("ok"):
+                        from scripts.guided_browser import BROWSER_SANDBOX_HINT
+
+                        if str(data.get("message", "")).startswith(BROWSER_SANDBOX_HINT):
+                            raise SystemExit(BROWSER_SANDBOX_HINT)
+                        raise SystemExit(
+                            "Standalone rehearsal stopped. Check the local browser installation and guided server configuration."
+                        )
+                    return data
+                finally:
+                    conn.close()
+
+            threading.Thread(target=app.serve_forever, daemon=True).start()
+            try:
+                if post(action="modes")["modes"] != ["rehearsal"]:
+                    raise SystemExit("Expected rehearsal only.")
+                turn = post(action="start", mode="rehearsal")
+                for expected in (
+                    "connect",
+                    "paste_evidence",
+                    "evidence",
+                    "paste_request",
+                    "request",
+                    "preview",
+                    "send_confirmation",
+                    "paste_lookup",
+                    "lookup",
+                    "verify",
+                    "complete",
+                ):
+                    if (
+                        turn.get("mode") != "rehearsal"
+                        or turn["phase"] != expected
+                        or turn["terminal"] != (expected == "complete")
+                    ):
+                        raise SystemExit("Unexpected rehearsal phase. Stopping.")
+                    print("PASS standalone rehearsal", expected)
+                    if expected == "complete":
+                        break
+                    turn = post(
+                        action="approve",
+                        session=turn["session"],
+                        approval=turn["approval"],
+                        account="BU - ACME ENTERPRISE CORP",
+                        children=list(range(1, len(turn["children"]) + 1)),
+                    )
+            finally:
+                app.shutdown()
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=["standalone", "classic"], default="classic")
+    if parser.parse_args().mode == "standalone":
+        standalone()
+    else:
+        main()

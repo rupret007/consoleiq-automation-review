@@ -1,0 +1,1303 @@
+"""Local-only questions for authorized history and manager account reviews.
+
+The browser holds the snapshot for the review lifetime. No second request,
+model call, persistence or clipboard handoff is needed for follow-ups.
+"""
+
+HISTORY_CHAT = r"""
+// Search one already authorized snapshot. No case text is kept across turns.
+const historyFields=["problem","impact","resolution"];
+// Break equal-date display ties consistently without implying time order.
+function historyOrdered(row){
+  return [...row.observations].sort((a,b)=>a.date.localeCompare(b.date)||
+    a.source.localeCompare(b.source)||a.reference.localeCompare(b.reference));
+}
+// Quoting opts into one contiguous field. Treat punctuation as data, never a pattern.
+function historyLiteral(field,phrase){
+  const text=field.normalize("NFC").toLowerCase();
+  for(let i=text.indexOf(phrase);i>=0;i=text.indexOf(phrase,i+1)){
+    const end=i+phrase.length;
+    const left=text.slice(Math.max(0,i-4),i),right=text.slice(end,end+4);
+    // A trailing sentence period is fine, but not another version component.
+    if(/[\p{L}\p{M}\p{N}_+#\p{Pd}][.]?$/u.test(left)) continue;
+    if(/^[.]?[\p{L}\p{M}\p{N}_+#\p{Pd}]/u.test(right)) continue;
+    return true;
+  }
+  return false;
+}
+// Same identifier and Unicode word boundaries as history_sources.milestone_matches.
+function historyDefectMention(field,code){
+  const refs=field.matchAll(/(?<![\p{L}\p{N}_])[Cc][Ss][Cc][A-Za-z]{2}[0-9]{5}(?![\p{L}\p{N}_])/gu);
+  for(const hit of refs) if(hit[0].toUpperCase()===code) return true;
+  return false;
+}
+function historyMatches(cases, topic, exact=null) {
+  const aliases=new Map([
+    ["sign in","login"],["log in","login"],["signin","login"],["logins","login"],
+    ["time out","timeout"],["time outs","timeout"],["timed out","timeout"],["timeouts","timeout"],
+    ["e mail","email"],["emails","email"],["e mails","email"],
+    ["calls","call"],["errors","error"],["failures","failure"],
+    ["certificates","certificate"],["transfers","transfer"],["servers","server"]
+  ]);
+  function terms(field) {
+    const value=field.normalize("NFC").toLowerCase();
+    const tokens=Array.from(value.matchAll(/[\p{L}\p{M}\p{N}]+(?:\+\+|#)?/gu));
+    const result=new Map();
+    for(let i=0;i<tokens.length;i++){
+      let raw=tokens[i][0];
+      const next=tokens[i+1];
+      if(next){
+        const pair=raw+" "+next[0];
+        const gap=value.slice(tokens[i].index+raw.length,next.index);
+        if(aliases.has(pair)&&/^[\s\p{Pd}]+$/u.test(gap)){raw=pair;i++;}
+      }
+      result.set(raw,aliases.get(raw)||raw);
+    }
+    return result;
+  }
+  const wanted=terms(topic);
+  if(!wanted.size) return {hits:[],suggestions:[]};
+  const available=new Set();
+  function match(o) {
+    if(exact){
+      const cues=new Map();
+      for(const field of historyFields){
+        if(o[field]&&exact(o[field],topic)) cues.set(field,[topic]);
+      }
+      return cues.size?{via:[],cues,date:o.date,observation:o}:null;
+    }
+    const seen=new Set(),forms=new Map(),fields=new Map();
+    for(const field of historyFields){
+      if(!o[field]) continue;
+      const words=terms(o[field]);
+      fields.set(field,words);
+      for(const [raw,key] of words){seen.add(raw);forms.set(key,raw);}
+    }
+    if(wanted.size>1) for(const key of wanted.values()){
+      if(forms.has(key)) available.add(key);
+    }
+    const via=[],matched=new Set();
+    for(const [raw,key] of wanted){
+      if(seen.has(raw)){matched.add(raw);continue;}
+      const alternate=forms.get(key);
+      if(!alternate) return null;
+      matched.add(alternate);
+      via.push(raw+" → "+alternate);
+    }
+    // Attribute the exact forms used by ranking, including the chosen alias.
+    const cues=new Map();
+    for(const [field,words] of fields){
+      const found=[...matched].filter(term=>words.has(term));
+      if(found.length) cues.set(field,found);
+    }
+    const split=![...cues.values()].some(found=>found.length===matched.size);
+    return {via,cues,split,date:o.date,observation:o};
+  }
+  const byMatch=(a,b)=>a.via.length-b.via.length||b.date.localeCompare(a.date);
+  const hits=[];
+  for(const row of cases){
+    const matches=historyOrdered(row).map(match).filter(Boolean).sort(byMatch);
+    if(matches.length) hits.push({...row,best:matches[0]});
+  }
+  hits.sort((a,b)=>byMatch(a.best,b.best)||a.sr.localeCompare(b.sr));
+  // Only reuse words from the question. Never present partial evidence as a hit.
+  const suggestions=[];
+  if(!exact&&!hits.length) for(const [raw,key] of wanted){
+    if(!available.has(key)||raw.length<3||raw.length>40||
+       /^(?:the|and|for|from|this|that|with|not|without|when|after|before|are|was|were|has|have|our|their|any|keeps|can|how|but|what|where|why|been|does|other)$/.test(raw)) continue;
+    available.delete(key); // Keep only the first spelling of each alias group.
+    suggestions.push("Find "+raw);
+    if(suggestions.length===3) break;
+  }
+  return {hits,suggestions};
+}
+
+// Optional second pass. The two cues describe a lead, never a diagnosis.
+const historyTopics=[
+  ["Remote access",/\b(?:vpn|virtual private network|remote access|secure tunnel|remote tunnel)\b/],
+  ["Calling",/\b(?:calls?|calling|telephony|softphone|phone service|voice service|voip|callers?)\b/],
+  ["Email",/\b(?:e ?mail|mail|mailbox|messages? to external (?:partners|recipients))\b/],
+  ["Certificates",/\b(?:(?:ssl|tls|https|site) certs?|certificates?)\b/],
+  ["Wireless",/\b(?:wi ?fi|wireless|wlan)\b/],
+  ["Sign-in",/\b(?:sign ?in|log ?in|authentication)\b/]
+];
+const historySymptoms=[
+  ["Disconnects",/\b(?:disconnections?|disconnect(?:s|ed|ing)?|drops?|dropped|dropping|reconnect(?:s|ing)?|loses? connection|connection lost)\b/],
+  ["Repeated prompts",/\b(?:repeated(?:ly)? (?:login |sign in |authentication )?prompts?|prompted (?:again|repeatedly)|prompts? (?:keep appearing|won't stop)|again and again|login loop|authentication loop)\b/],
+  ["Audio loss",/\b(?:one way (?:audio|voice)|(?:can't|cannot|couldn't|could not|unable to) hear|audio (?:loss|(?:is |was )?missing|cuts out)|missing audio|speech cuts out|voice drops out|hears? nothing|dead air)\b/],
+  ["Delivery failure",/\b(?:bounc(?:e|es|ing|ed)(?: back)?|rejected|delivery (?:failed|failures?)|undeliverable|returned to sender)\b/],
+  ["Expired",/\b(?:expired|lapsed|past (?:its )?expiration)\b/],
+  ["Access denied",/\b(?:denied|blocked|locked out|(?:could not|can't|cannot|unable to) (?:sign ?in|log ?in|connect))\b/],
+  ["Timeout",/\b(?:timed? ?outs?|timing out)\b/]
+];
+const historyPairs=new Map([
+  ["Remote access",["Disconnects","Repeated prompts","Access denied","Timeout"]],
+  ["Calling",["Disconnects","Audio loss"]],
+  ["Email",["Delivery failure"]],
+  ["Certificates",["Expired"]],
+  ["Wireless",["Disconnects","Access denied","Timeout"]],
+  ["Sign-in",["Repeated prompts","Access denied","Timeout"]]
+]);
+// Direct search includes literal denials. Only broadening needs this guard.
+function historyCueText(value){
+  return value.toLowerCase().replace(/[’]/g,"'").replace(/[\p{Pd}\s]+/gu," ").trim();
+}
+// A narrative introduction can turn an apparent incident into a question,
+// correction, rumor or exercise. Do not discard that context to offer a lead.
+const historyCorrectionCue=/\b(?:retract(?:s|ed|ing|ion)?|false (?:alarm|positive|report)|ruled out|disproved|debunked|reported in error)\b|^correction\b/;
+function historyTentative(text){
+  return /\b(?:rumou?r(?:s|ed)?|hearsay|heard (?:that|the|a|an)|gossip|word around|apparently|unverified|alleged(?:ly)?|supposedly|just talk|unsubstantiated)\b/.test(text)
+    || /\b(?:suspect(?:s|ed)?|speculat(?:e|es|ed|ion)|may have|might|could have|would happen|maybe|perhaps|guess(?:es|ed|ing)?)\b/.test(text)
+    || /\b(?:retracted|debunked|disputed|false report|scratch that|claim was wrong|(?:nobody|nothing) (?:has |had )?(?:checked|confirmed|reported|verified))\b/.test(text)
+    || /\b(?:what (?:would |will )?happens?|what to do|how to|in case|wonder(?:s|ed|ing)?|curious|(?:ask(?:s|ed|ing)?|question) (?:about |us )?(?:why|how|what|when|does|did|can|could|would))\b/.test(text)
+    || /\b(?:(?:training|workshop) (?:guide|materials?|slides?|video|manual|session)|tutorial|walkthrough|role play|drill|(?:lab|practice|classroom) exercise|(?:sample|mock) (?:case|ticket)|simulate|pretend|imagine|for practice|walks? learners through)\b/.test(text)
+    || historyCorrectionCue.test(text);
+}
+function historyUnsafeToBroaden(text){
+  // Keep inability symptoms distinct from statements denying a symptom.
+  const rest=text.replace(/\b(?:could not|couldn't|can't|cannot) (?=(?:sign ?in|log ?in|connect|hear)\b)|\bwon't (?=stop\b)/g,"");
+  return /\b(?:no|not|never|without|except|excluding|excluded|none|neither|nor|cannot|[a-z]+n't|denies|denied having|ruled out|negative for|unrelated)\b/.test(rest)
+    || /\b(?:if|suppose|supposing|hypothetical|hypothetically|prevent|avoid|false alarm|false positive|unconfirmed|disproved|myth|working normally|(?:remained|stayed) (?:connected|stable|up))\b/.test(rest)
+    || /\b(?:whether|possibly|possible|uncertain|simulation|simulated|training (?:scenario|exercise|example)|practice scenario|assume|assuming)\b/.test(rest)
+    || /\b(?:potential|likely|probable) (?:root )?cause\b/.test(rest)
+    || historyTentative(rest)
+    || /^(?:did|does|could|would|might|can|should|will|what|where|why|how)\b/.test(rest);
+}
+// Require a lost network link, not a lost wireless device or weak signal.
+const wirelessLink=String.raw`\b(?:wi ?fi|wireless|wlan) (?:link|connection|connectivity)\b`;
+const wirelessLoss=new RegExp(
+  String.raw`\b(?:loses?|losing|lost|loss of) (?:(?:the|its|my|our|their|his|her) )?`+wirelessLink+
+  "|"+wirelessLink+String.raw` (?:(?:(?:was|is|gets?|got) )?lost|(?:keeps? )?(?:cuts?|cutting) out)\b`
+);
+// Keep Wi-Fi as the subject. "Audio over Wi-Fi cuts out" describes audio.
+// Allow a short location before the symptom, never arbitrary intervening text.
+const wifiLocation=String.raw`(?:at|in|on|near|by) (?:the )?(?:[a-z0-9]+ ){0,3}`+
+  String.raw`(?:library|office|building|hall|floor|room|lobby|desk|cafeteria|warehouse|campus|station|lab|wing|branch|site|reception|home|entrance|area)(?: (?:[a-z]|[a-z]?[0-9]{1,4}[a-z]?))?`;
+const wifiCutout=new RegExp(
+  String.raw`^(?:(?:the|our|my) )?(?:(?:office|guest|corporate|public|staff) )?(?:wi ?fi|wlan|wireless network)`+
+  "(?: "+wifiLocation+")?"+String.raw` (?:keeps? cutting|is cutting|cuts?|cutting) out\b(?! (?:of|the|a|an|background|noise|static|interference|steps?|unwanted|extra)\b)`
+);
+// Keep expiry attached to the object. A password can expire while a
+// certificate remains valid, even within a single short observation.
+function historyCertificateExpiry(text){
+  if(/\b(?:password|token|cookie|license|subscription|session|registration|credential)s?\b/.test(text)) return false;
+  if(/\b(?:reminder|policy|training|guide|exercise|scenario|tutorial|demo|sample|template|example|simulation|test case|glossary|quiz|documentation|explains?|defines?|definition|meaning|instructions?|false|incorrect|mistaken|claim|mistake|may|would|could|should|will|when|unless|risk|whether)\b/.test(text)) return false;
+  return historyCertificatePair(text);
+}
+function historyCertificatePair(text){
+  return /\b(?:certificates?|(?:ssl|tls|https|site) certs?) (?:that |which )?(?:(?:has|had|have|is|was|were|are) )?(?:expired|lapsed|past (?:its )?expiration)\b/.test(text)
+    || /\b(?:expired|lapsed) (?:(?:ssl|tls|https|site) certs?|(?:(?:ssl|tls|https|site) )?certificates?)\b/.test(text);
+}
+// Requiring the call to be the lost connection avoids treating nearby
+// equipment, packet and volume changes as ended conversations.
+// "Cut off" can also mean interrupted speech. Require a transfer context.
+const callCutOff=/\b(?:calls?|callers?) (?:was|were|got|gets?|getting|keeps? getting) (cut off)\b(?= (?:during|on|after|before|in) (?:(?:a|the|warm|cold|consult) ){0,2}transfers?\b)/;
+function historyCallDisconnect(text,correction=false){
+  const otherCall=/\b(?:api|function|procedure|method|webhook|rpc|http|system call|strike|margin|calendar|schedule|agenda|bingo|option premium)\b/;
+  const otherLoss=/\b(?:packets?|volume|fees?|price|cost|trailing|digits?|zeros?|rate|statistics|metric|threshold|button|menu)\b/;
+  const illustrative=/\b(?:test case|example|training|exercise|tutorial|guide|template|manual|demo|scenario|policy|simulation|may|would|should|will|risk)\b/;
+  if(otherCall.test(text)||otherLoss.test(text)||illustrative.test(text)) return false;
+  if(!correction&&/\b(?:false|incorrect|mistaken|claims?|claimed|rumor|denied|full completion)\b/.test(text)) return false;
+  if(callCutOff.test(text)) return true;
+  const subject=/\b(?:calls?|callers?|softphone|telephony|voip|phone service|voice service) (?:(?:was|were|is|are|got|gets?|getting|keeps?|kept|keeps? getting|unexpectedly|suddenly) )?(?:drops?|dropped|dropping|disconnects?|disconnected|disconnecting|disconnections?)\b/.exec(text);
+  if(subject){
+    const tail=text.slice(subject.index+subject[0].length);
+    if(!tail||/^[, ]+(?:during|on|after|before|when|while|in|at|mid|twice|from|every|again|frequently|intermittently|unexpectedly|abruptly|randomly|suddenly|each|once|repeatedly|yesterday|today|this|since|as|issue)\b/.test(tail)
+      || (correction&&/^ (?:was|were|is) (?:a )?false alarm\b/.test(tail))) return true;
+  }
+  return /\b(?:dropping|dropped|disconnected) (?:(?:the|my|our|a|one|two|three|several) )?(?:(?:active|live|incoming|outgoing|inbound|outbound|voice|customer) ){0,2}calls?\b(?! (?:log|record|data|details|report|summary|recording|list|history|count|queue|alert|notification|example|field|icon|test|reason|code)\b)/.test(text);
+}
+// A missed alert, recording or ringtone is not evidence of lost speech.
+function historyCallAudio(text,{phrase,index},correction=false){
+  if(!correction&&/\b(?:false|mistaken|incorrect|denied|erroneously|unfounded|accidentally)\b/.test(text)) return false;
+  if(/\b(?:training|exercise|demo|guide|example|tutorial|troubleshooting|test|tests|option|script|wiki|article|idea|zero|simulation|feature|hypothesis|template|policy|request|may|would|should|risk|scenario|recordings?|voicemail|notifications?|alerts?|ringtone|music|video|podcast|presentation)\b/.test(text)) return false;
+  if(phrase.endsWith(" hear")){
+    const tail=text.slice(index+phrase.length);
+    // Keep the original terse "caller couldn't hear", plus a bounded
+    // participant or timing phrase. Never drop an unknown object.
+    return !tail||/^ (?:(?:(?:the|our|my|their|other) ){0,2}(?:agents?|callers?|customers?|specialist|participants?|party|person|speaker|voice)|anyone|anything|each other|me|you|us|them|him|her|after transfer|during the call)(?=$|[, ]+(?:after|during|before|on|in|at|from|either|anymore|since|once|when|while|and|but|following|onward|mid)\b)/.test(tail);
+  }
+  return true;
+}
+function historyConcepts(value) {
+  const text=historyCueText(value);
+  if(historyUnsafeToBroaden(text)) return null;
+  const find=rules=>rules.flatMap(([label,re])=>{
+    const hit=re.exec(text);
+    return hit?[{label,phrase:hit[0],index:hit.index}]:[];
+  });
+  // Voice dropping out describes interrupted audio. Leave independent
+  // disconnections in the same passage ambiguous.
+  const symptoms=find(historySymptoms).filter(s=>{
+    if(s.label!=="Disconnects"||!/\bvoice drops out\b/.test(text)) return true;
+    return historySymptoms.find(([label])=>label==="Disconnects")[1].test(text.replace(/\bvoice drops out\b/g," "));
+  });
+  const cutoff=callCutOff.exec(text);
+  if(cutoff&&!symptoms.some(s=>s.label==="Disconnects"))
+    symptoms.push({label:"Disconnects",phrase:cutoff[1],index:cutoff.index+cutoff[0].length-cutoff[1].length});
+  const cutout=wifiCutout.exec(text);
+  if(cutout&&/\b(?:but|actually|incorrect|mistaken|false|misreported|claim|rumou?r|would|only if|simulate|supposedly|reported as|retracted|disputed|rather than)\b/.test(text)) return null;
+  const loss=wirelessLoss.exec(text)||cutout;
+  if(loss){
+    if(/\b(?:training|tutorial|guide|example|demo|scenario|drill|might|could|would|may|risk of|worried about|fear of|warning about|denied)\b/.test(text)) return null;
+    if(/\blost (?:packets?|data|frames?|speed|bandwidth|capacity)\b/.test(text)) return null;
+    if(!symptoms.some(s=>s.label==="Disconnects"))
+      symptoms.push({label:"Disconnects",phrase:loss[0],index:loss.index});
+  }
+  if(symptoms.length!==1) return null;
+  const symptom=symptoms[0];
+  const topics=find(historyTopics);
+  // Sign-in can qualify the VPN prompt, but two different services are ambiguous.
+  const services=topics.filter(t=>t.label!=="Sign-in");
+  const selected=services.length?services:topics;
+  if(selected.length!==1) return null;
+  if(topics.length>1&&selected[0].label!=="Remote access") return null;
+  const topic=selected[0];
+  if(!historyPairs.get(topic.label).includes(symptom.label)) return null;
+  if(topic.label==="Calling"&&symptom.label==="Audio loss"&&!historyCallAudio(text,symptom)) return null;
+  if(topic.label==="Calling"&&symptom.label==="Disconnects"&&!historyCallDisconnect(text)) return null;
+  if(topic.label==="Certificates"&&!historyCertificateExpiry(text)) return null;
+  if(topic.label==="Wireless"&&symptom.label==="Disconnects"&&
+     /\b(?:suspect(?:s|ed)?|alleged|unverified|unfounded|unaffected|(?:stay(?:ed|s)?|remained) (?:online|connected|up|stable)|works? fine)\b/.test(text)) return null;
+  const between=text.slice(Math.min(topic.index,symptom.index),Math.max(topic.index,symptom.index));
+  if(between.length>100||/\b(?:but|while|whereas|however)\b/.test(between)) return null;
+  return {topic,symptom,label:topic.label+" · "+symptom.label,
+    transfer:topic.label==="Calling"&&/\btransfer(?:s|red|ring)?\b/.test(text),
+    timing:topic.label==="Calling"&&historyTransferWording(text)};
+}
+
+// A reading aid for the chosen passage, never a filter or a ranking signal.
+// Only use the incident text before any speculative cause.
+function historyTransferWording(text){
+  if(/\b(?:file|files|wire|funds?|balance|money|data|document|documents|bank|payment|planned|scheduled|might|tomorrow|may|would)\b/.test(text)) return false;
+  const phrase=/\b(?:(?:after|during|once|following|on) (?:(?:the|a) )?(?:(?:warm|blind|cold|consult|attended|call) )?transfer|(?:after|once) being (?:(?:warm|blind|cold) )?transferred)\b/.exec(text);
+  if(!phrase) return false;
+  const tail=text.slice(phrase.index+phrase[0].length);
+  return !tail||/^[,:]|^ (?:handoff|conference|completed|connected|to (?:the )?(?:billing|support|sales|retention|escalations? queue|another agent|queue))\b/.test(tail);
+}
+
+// Only a complete incident before a tentative cause can supply related cues.
+// Keep the full original field for inspection. Never split the user's query.
+function historyIncident(passage){
+  const marker=/\b(?:suspected|possible|potential|likely|probable) (?:root )?cause\b/i.exec(passage);
+  if(!marker) return historyConcepts(passage);
+  const before=passage.slice(0,marker.index).trimEnd();
+  if(!/[,–—]$/.test(before)) return null;
+  const incident=before.slice(0,-1).trim();
+  const explanation=passage.slice(marker.index+marker[0].length).trim();
+  if(!/^[:–—-]/.test(explanation)) return null;
+  if(!incident||!/[a-z0-9]/i.test(explanation)||/["“”]/.test(passage)) return null;
+  const tail=historyCueText(explanation);
+  if(historyUnsafeToBroaden(tail)||/\b(?:but|however|actually|incorrect|mistaken|false|unfounded|retracted|denied|instead|rather than)\b/.test(tail)) return null;
+  if(/\b(?:training|practice|example|sample|mock|test|workshop|exercise|handout|classroom|scenario|demo)\b/i.test(incident)
+    || /\b(?:allegation|hypothesis|claim|question|reported as|denied that|unconfirmed|possibly|unclear|doubt|unlikely|think|believe|may|could|would|theory|asks?|asked|query|alert only|heard|seems?)\b/i.test(incident)
+    || /\b(?:incorrect(?:ly)?|false(?:ly)?|mistaken(?:ly)?|misdiagnosed|yet|but|however|stayed active|remained active)\b/i.test(incident)) return null;
+  const pair=historyConcepts(incident);
+  return pair?{...pair,tentativeCause:true}:null;
+}
+
+// This is a review cue, never a determination that the incident was false.
+// Match all three cues in one passage of the same SR, independently of ranking.
+function historyCorrection(row,query,day){
+  const service=historyTopics.find(([name])=>name===query.topic.label)[1];
+  const symptom=historySymptoms.find(([name])=>name===query.symptom.label)[1];
+  for(const o of historyOrdered(row).reverse()){
+    if(o.date<day) break;
+    for(const key of historyFields){
+      if(!o[key]) continue;
+      for(const [,passage,end] of o[key].matchAll(/([^.!?;\r\n。！？]+)([.!?。！？]*)/gu)){
+        if(/[?？]/u.test(end)) continue;
+        const text=historyCueText(passage);
+        if(!historyCorrectionCue.test(text)) continue;
+        if(/\b(?:whether|hypothetical|if|tutorial|training|simulate|could this be|cannot be ruled out|not (?:been |a )?(?:ruled out|retracted|false alarm))\b/.test(text)) continue;
+        const calling=query.topic.label==="Calling"&&query.symptom.label==="Disconnects";
+        if(!service.test(text)) continue;
+        const cue=symptom.exec(text);
+        if(calling ? !historyCallDisconnect(text,true) : !cue) continue;
+        if(query.topic.label==="Calling"&&query.symptom.label==="Audio loss"&&
+           !historyCallAudio(text,{phrase:cue[0],index:cue.index},true)) continue;
+        if(query.topic.label==="Certificates"&&!historyCertificatePair(text)) continue;
+        const when=o.date===day?"same day, order unknown":"later";
+        return "Review possible correction ("+when+") · "+o.date+" · "+o.source+" ["+o.reference+"]";
+      }
+    }
+  }
+  return "";
+}
+
+function historyLeadRank(a,b){
+  return a.distance-b.distance||b.date.localeCompare(a.date);
+}
+function* historyRelated(cases,query) {
+  for(const row of cases){
+    let best;
+    for(const observation of historyOrdered(row)){
+      for(const key of historyFields){
+        const field=observation[key];
+        if(!field) continue;
+        // Preserve question marks until each passage has been assessed.
+        // A separate request for help does not negate a reported incident.
+        for(const [,passage,end] of field.matchAll(/([^.!?;\r\n。！？]+)([.!?。！？]*)/gu)){
+          if(/[?？]/u.test(end)) continue;
+          const pair=historyIncident(passage);
+          if(!pair||pair.label!==query.label) continue;
+          const via=[pair.topic.phrase,pair.symptom.phrase];
+          const distance=Number(via[0]!==query.topic.phrase)+Number(via[1]!==query.symptom.phrase);
+          const match={via,distance,field:key,timing:pair.timing,tentativeCause:pair.tentativeCause,date:observation.date,observation,cues:new Map([[key,via]])};
+          if(!best||historyLeadRank(match,best)<0) best=match;
+        }
+      }
+    }
+    if(best) yield {...row,best,correction:historyCorrection(row,query,best.date)};
+  }
+}
+
+// The reader has already enforced account identity and snapshot completeness.
+// Calendar days come from the approved reader. Snapshot age, observation
+// age and the date of a text match are different facts.
+function historyDateLine(report,row){
+  const obs=historyOrdered(row), latest=obs.at(-1)?.date;
+  const prefix="SR "+row.sr+" · ";
+  if(!latest) return prefix+"Observation date unknown";
+  const sources=new Set(obs.filter(o=>o.date===latest).map(o=>o.source));
+  const labels=[...sources].map(name=>{
+    const snapshot=report.sources?.[name];
+    const days=(Date.parse(snapshot)-Date.parse(latest))/86400000;
+    if(!Number.isInteger(days)||days<0) return name;
+    return name+(days===0?" same day":" "+days+(days===1?" day":" days")+" before snapshot");
+  });
+  const matched=row.best?.date;
+  return prefix+"Last observed "+latest+" · "+labels.join(" / ")+
+    (matched&&matched<latest?" · Matched "+matched:"");
+}
+
+function historyCoverage(report) {
+  const loaded=[],lines=[],labels=[],guidance=[],evidence=[];
+  // Only the approved reader assesses age. A case date or browser clock
+  // cannot tell us whether a snapshot was marked stale at review time.
+  const assessed=Array.isArray(report.stale);
+  for(const name of ["AdoptIQ","TACTrack"]){
+    const state=report.sources?.[name];
+    const disabled=report.disabled?.includes(name);
+    const withheld=state==="Over 500 case rows · source withheld";
+    if(disabled||withheld||!/^\d{4}-\d{2}-\d{2}$/.test(state)){
+      const reason=disabled?"Disabled":withheld?"Withheld (over 500 rows)":"Unavailable or incomplete";
+      labels.push(name+" · "+reason);
+      lines.push(name+" · "+reason+" · No count available");
+      const action=disabled?"Check whether this source is intended for the review.":
+        withheld?"Ask the source owner for an approved snapshot within the row limit.":
+        "Check source availability and validation before interpreting missing cases.";
+      guidance.push(name+" · "+reason+". "+action);
+      evidence.push(name+" · "+reason+" · Snapshot age unavailable");
+      continue;
+    }
+    const ids=new Set();
+    let newest="";
+    for(const row of report.cases){
+      for(const o of row.observations){
+        if(o.source!==name) continue;
+        ids.add(row.sr);
+        if(o.date>newest) newest=o.date;
+      }
+    }
+    loaded.push(ids);
+    const stale=assessed&&report.stale.includes(name);
+    const label=name+" · "+state+(stale?" (stale)":"");
+    const advice=stale?"Over 30 days old at review. Request a newer approved snapshot and rebuild the review.":
+      assessed?"No stale flag at review.":"Age not assessed. Check the snapshot date before relying on it.";
+    guidance.push(label+" · "+advice+(ids.size?"":" 0 SRs loaded. Check coverage."));
+    evidence.push(label+" · "+(newest?"Newest observation "+newest:"0 SRs loaded"));
+    labels.push(ids.size?label:label+" · 0 SRs loaded");
+    lines.push(label+" · "+ids.size+" distinct "+(ids.size===1?"SR":"SRs")+" loaded"+
+      (newest?" · Newest observation "+newest:""));
+  }
+  let groups=null;
+  if(loaded.length){
+    const union=new Set(loaded.flatMap(ids=>[...ids]));
+    lines.push("Distinct SRs in this review · "+union.size);
+    if(loaded.length===2){
+      groups={both:[],adoptiq:[],tactrack:[]};
+      for(const row of report.cases){
+        const a=loaded[0].has(row.sr), t=loaded[1].has(row.sr);
+        if(a||t) groups[a&&t?"both":a?"adoptiq":"tactrack"].push(row);
+      }
+      lines.push("SRs present in both snapshots · "+groups.both.length,
+        "AdoptIQ only · "+groups.adoptiq.length+" / TACTrack only · "+groups.tactrack.length,
+        "These counts compare the loaded snapshots. Different coverage or dates can explain gaps.");
+    }
+  } else lines.push("No case snapshot was available to search.");
+  lines.push("Counts cover the loaded snapshots only. Missing history cannot establish that no cases exist.");
+  guidance.push("Snapshot age differs from case activity. Live freshness is unknown. No sources were refreshed.");
+  return Object.freeze({guidance:guidance.join("\n"),evidence,summary:labels.join(" / "),detail:lines.join("\n"),available:loaded.length>0,groups});
+}
+
+// Only complete read questions can select a case or reuse follow-up focus.
+function historyIntent(words) {
+  if(/^(?:what is missing|which fields are available|show field coverage)$/.test(words)) return "fields";
+  if(/^(?:what changed|what happened|history|timeline|show (?:the )?(?:history|evidence|sources)|compare (?:the )?sources|what do the sources say)$/.test(words)) return "timeline";
+  if(/^(?:(?:(?:what is|what was|what about|show) (?:the |its )?)?(?:latest |last recorded |latest recorded )?status|is it (?:closed|open))$/.test(words)) return "status";
+  if(/^(?:(?:show |what was |what is |what about )?(?:the )?impact)$/.test(words)) return "impact";
+  if(/^(?:(?:show |what was |what is |what about )?(?:the )?(?:resolution|fix)|(?:how was|was|is) it (?:fixed|resolved))$/.test(words)) return "resolution";
+  if(/^(?:did it happen again|has this happened before|have we seen (?:it|this) before)$/.test(words)) return "recurrence";
+  return "";
+}
+
+function historyTarget(words) {
+  const bare=words.match(/^(\d{9})$/);
+  if(bare) return {sr:bare[1],intent:"timeline"};
+  const token=words.match(/\bsr *#? *(\d{9})\b/);
+  if(!token) return null;
+  const before=words.slice(0,token.index);
+  const after=words.slice(token.index+token[0].length);
+  let intent="";
+  if(before==="is " && /^ (?:already )?tracked$/.test(after)) intent="tracking";
+  else if(!after){
+    if(/^is there (?:an? )?(?:open )?(?:action )?plan for $/.test(before)) intent="tracking-plan";
+    else if(/^is there (?:an? )?(?:open )?(?:adoption )?barrier for $/.test(before)) intent="tracking-barrier";
+    else if(/^(?:(?:show|find|look up|show me) )?$/.test(before)) intent="timeline";
+    else if(/ (?:for|of|on|about) $/.test(before))
+      intent=historyIntent(before.replace(/ (?:for|of|on|about) $/,""));
+  } else if(!before&&/^(?: *: *| )/.test(after)){
+    intent=historyIntent(after.replace(/^ *: *|^ /,""));
+  } else if(/^(?:how was|was|is) $/.test(before)&&/^ (?:fixed|resolved|open|closed)$/.test(after)){
+    intent=historyIntent(before+"it"+after);
+  }
+  return intent?{sr:token[1],intent}:null;
+}
+
+// Match whole questions. The snapshot contains titles and a rating, not arbitrary filters.
+function historyAccountTopics(words){
+  if(/^what (?:customer )?pulse(?: rating)? was stored at the last read(?:,? and on what date)?$/.test(words)) return ["pulse"];
+  const subject=words.replace(/ for this account$/,"");
+  if(/^what is (?:the |our )?(?:customer )?pulse(?: rating)?$/.test(subject)) return ["pulse"];
+  const list=subject.replace(/^(?:show(?: me)? |list |(?:which|what) are |do we have (?:any )?)/,"");
+  const parts=list.split(/, (?:and )?| (?:and|&) /);
+  const topics=[];
+  for(const part of parts){
+    const item=part.replace(/^(?:the |our )/,"");
+    let topic;
+    if(/^(?:customer )?pulse(?: rating)?$/.test(item)) topic="pulse";
+    else if(/^(?:titles of (?:the )?)?(?:open )?(?:action )?plans$/.test(item)) topic="plans";
+    else if(/^(?:titles of (?:the )?)?(?:open )?(?:adoption )?barriers$/.test(item)) topic="barriers";
+    if(!topic||topics.includes(topic)) return null;
+    topics.push(topic);
+  }
+  return topics;
+}
+
+// Native maxlength clips pasted qualifiers before the matcher can reject them.
+// Keep the whole draft editable. Count UTF-16 units before normalization.
+const historyLimit=300, managerLimit=120;
+function questionIssue(text,limit){
+  if(text.length>limit) return "Shorten the question to "+limit+" characters or fewer.";
+  if(/[\r\n\u2028\u2029]/.test(text.trim())) return "Enter one question on a single line.";
+  return "";
+}
+function questionEditor(label,limit,onEdit){
+  const input=el("textarea","");
+  input.rows=1;
+  input.setAttribute("aria-label",label);
+  input.spellcheck=false;
+  input.autocomplete="off";
+  const warning=el("p","muted");
+  warning.setAttribute("role","status");
+  function check(){
+    const issue=questionIssue(input.value,limit);
+    warning.textContent=issue;
+    warning.hidden=!issue;
+    input.setAttribute("aria-invalid",String(!!issue));
+    return !issue;
+  }
+  input.oninput=()=>onEdit(!check());
+  function clear(){input.value="";check();}
+  clear();
+  return {input,warning,check,clear};
+}
+
+// Readers validate observation dates and group by SR before this local filter.
+function historyStatusSet(obs,stale){
+  const latest=obs.at(-1)?.date;
+  const lastDay=obs.filter(o=>o.date===latest);
+  const populated=lastDay.filter(o=>o.status?.trim());
+  const values=new Set(populated.map(o=>o.status.trim()));
+  const reasons=[];
+  if(!latest||populated.length<lastDay.length) reasons.push("Missing status");
+  if(values.size>1) reasons.push("Conflicting statuses");
+  if(lastDay.some(o=>stale.includes(o.source))) reasons.push("Stale source");
+  // An unambiguous label can still be outside the Open/Closed grouping.
+  const agreed=reasons.length?null:populated[0].status.trim();
+  if([...values].some(v=>v!=="Open"&&v!=="Closed")) reasons.push("Other status");
+  const group=reasons.length?"Review":agreed;
+  return {latest,lastDay,populated,values,group,reasons,agreed};
+}
+
+function historyStatusFilter(report,words,exact){
+  const match=words.match(/^(?:show|list|how many) (open|closed) (?:cases|srs)$/);
+  if(!exact&&!match&&words!=="review case statuses") return null;
+  const target=!match?"Review":match[1]==="open"?"Open":"Closed";
+  const groups={Open:[],Closed:[],Review:[]};
+  for(const row of report.cases){
+    const state=historyStatusSet(historyOrdered(row),report.stale||[]);
+    groups[state.group].push({...row,state});
+  }
+  if(exact){
+    const rows=Object.values(groups).flat().filter(row=>row.state.agreed===exact);
+    const summary="Exact recorded status “"+exact+"” · Latest date per SR in loaded history only. "+
+      "Missing, conflicting and stale latest evidence excluded. Verify live status separately. ";
+    return {rows,summary,exact,offerReview:groups.Review.length>0};
+  }
+  const label=target==="Review"?"Needs review":"Recorded "+target;
+  const summary=label+" · Latest date per SR in loaded history only. "+
+    "Open "+groups.Open.length+" · Closed "+groups.Closed.length+" · Needs review "+groups.Review.length+
+    ". Verify live status separately. ";
+  const hint=target==="Review"?' To narrow by exact label, ask Show cases with status "Pending Customer". ':"";
+  return {rows:groups[target],summary:summary+hint,offerReview:target!=="Review"&&groups.Review.length>0};
+}
+
+// A title mention is a lead only. Never infer a foreign key from text.
+function historyTitleSRs(title){
+  const labelled=/(?:^|[\s(\[,{;])SR[ \t]*(?:[#:-][ \t]*)?([0-9]{9})(?=$|[\s)\]},;:]|[.!?](?:\s|$))/gi;
+  return new Set(Array.from(title.matchAll(labelled),hit=>hit[1]));
+}
+
+// Reverse lookup uses the same label boundaries and only returns reviewed SRs.
+function historyTitleFilter(report,words){
+  const query=words.match(/^which (?:reviewed )?(?:cases|srs) (?:are mentioned|appear) in (?:the )?(?:open )?(?:(?:action )?plan(?:s| titles)|(?:adoption )?barrier(?:s| titles))$/);
+  if(!query) return null;
+  const plan=words.includes("plan");
+  const kind=plan?"plan":"barrier";
+  const titles=plan?report.plans:report.barriers;
+  const counts=new Map();
+  let available=0;
+  for(const title of titles){
+    if(!title?.trim()) continue;
+    available++;
+    for(const sr of historyTitleSRs(title)) counts.set(sr,(counts.get(sr)||0)+1);
+  }
+  const summary="Explicit SR mentions in stored open "+kind+" titles · "+report.account+" · Snowflake read "+report.warehouse_as_of+". Source refresh date unknown. "+
+    (!available?"No titles returned. ":available<titles.length?"Some titles missing. ":"")+
+    "Mentions can include denials. Check CSConsole for actual links and other records. ";
+  return {rows:report.cases.filter(row=>counts.has(row.sr)),summary,counts,kind};
+}
+
+function historyTitleMentions(report,row,intent){
+  const sr="SR "+row.sr;
+  const lines=[sr+" · Stored open titles for "+report.account+" · Snowflake read "+report.warehouse_as_of+" · Source refresh date unknown."];
+  const mentions=title=>historyTitleSRs(title).has(row.sr);
+  const citations=["Snowflake · "+report.account+" · read "+report.warehouse_as_of+" · stored titles"];
+  for(const [kind,titles] of [["plan",report.plans],["barrier",report.barriers]]){
+    if(intent!=="tracking" && intent!=="tracking-"+kind) continue;
+    const available=titles.filter(title=>title?.trim());
+    const hits=available.filter(mentions);
+    const label=kind==="plan"?"Action plan":"Adoption barrier";
+    if(!hits.length) lines.push(label+" · "+(available.length?"No explicit SR mention found":"No titles returned"));
+    for(const title of hits) lines.push(label+" · "+title);
+    if(available.length<titles.length) lines.push(label+" · Some titles missing");
+  }
+  lines.push("A title mention cannot confirm a link. Other records may exist. Check CSConsole before creating anything.");
+  for(const o of historyOrdered(row)){
+    citations.push(o.source+" ["+o.reference+"] · "+o.date+((report.stale||[]).includes(o.source)?" · Stale source":"")+" · "+sr+" identity only");
+  }
+  return {text:lines.join("\n"),citations,next:row.sr,choices:["Show evidence","Latest recorded status","Show cases"]};
+}
+
+function historyAnswer(report, question, focus, explore=false, coverage=historyCoverage(report), retry=false) {
+  const answer=(text, citations=[], next="", choices=[])=>({text,citations,next,choices});
+  const unknown=()=>answer("I can look up a nine-digit SR, search case text, compare observations, or show the stored pulse, plans and barriers.");
+  const issue=questionIssue(question,historyLimit);
+  if(issue) return answer(issue);
+  const q=question.trim().toLowerCase();
+  if(!q || /\b(?:all accounts|other customers|switch account|portfolio)\b/.test(q))
+    return answer("Use one case from this account review at a time.");
+  const words=q.replace(/[?.! ]+$/,"").replace(/[ \t]+/g," ");
+  const caseAnswer=(...args)=>({...answer(...args),coverage:coverage.summary});
+  const selected=(sr,intent)=>{
+    const row=report.cases.find(c=>c.sr===sr);
+    if(!row) return caseAnswer("That SR is outside the available review. Choose a case shown here.",[],"",["Show cases"]);
+    const result=intent.startsWith("tracking")?historyTitleMentions(report,row,intent):historyCaseEvidence(row,report.stale||[],intent);
+    return {...result,coverage:coverage.summary,
+      observationDates:[historyDateLine(report,row)]};
+  };
+  if(/\d{9}/.test(q)){
+    const target=historyTarget(words);
+    if(!target) return answer("Enter one nine-digit SR by itself or ask one supported question, such as “What changed for SR …?”");
+    return selected(target.sr,target.intent);
+  }
+
+  if(/^(?:coverage|show (?:case )?coverage|what was searched|which sources were searched)[?.! ]*$/.test(q))
+    return answer(coverage.detail,[],"",["Show cases","Which sources should I refresh?",
+      ...(coverage.groups?["Show cases in both snapshots","Show cases only in AdoptIQ","Show cases only in TACTrack"]:[])]);
+  if(/^which (?:case )?(?:sources|snapshots) (?:should i refresh|need (?:attention|refreshing)|are stale|were (?:marked|flagged) stale)$/.test(words))
+    return answer(coverage.guidance,coverage.evidence,"",["Show cases","Which sources were searched?"]);
+  // Reserve ID-like queries before tokenization or retry. Validate the original
+  // spelling so Unicode case conversion cannot turn a non-ASCII code into a hit.
+  let defect="";
+  if(/csc(?:\b|[_-]|[\p{L}]{1,2}\b|[^\s]{0,4}\p{N})/u.test(q)){
+    const token=question.trim().replace(/^(?:have we seen|has there been|did we see) (.+?) before[?!.]?$/i,"$1")
+      .replace(/^(?:find|search|show cases (?:about|mentioning)|cases about)\s+/i,"")
+      .replace(/^(?:defect|bug)(?:\s+|:\s*)/i,"").replace(/[?!.]$/,"")
+      .replace(/^(?:"(.+)"|“(.+)”|\[(.+)\]|\((.+)\))$/,"$1$2$3$4");
+    if(!/^CSC[a-z]{2}[0-9]{5}$/i.test(token))
+      return answer("Enter one CSC defect ID by itself, with two letters and five digits after CSC.");
+    defect=token.toUpperCase();
+  }
+  // Preserve original case and spacing inside labels. A malformed filter
+  // must never fall through to keyword search in summaries.
+  let exactStatus="";
+  if(/^(?:show|list|find|search|how many) (?:cases|srs) with status\b/.test(words)){
+    const label=question.trim().match(/^(?:show|list|find|search|how many)\s+(?:cases|srs)\s+with\s+status\s+(?:"([^"“”]+)"|“([^"“”]+)”)[?!.]?$/i);
+    exactStatus=label?.[1]||label?.[2]||"";
+    if(!/\p{L}/u.test(exactStatus)||exactStatus.trim()!==exactStatus||exactStatus.length>256)
+      return answer("Put one recorded status in double quotes, for example: Show cases with status “Pending Customer”.");
+  }
+  const search=!exactStatus&&(q.match(/^(?:have we seen|has there been|did we see) (?!this |it )(.+?) before[?.! ]*$/)
+    || q.match(/^(?:search|find|show cases (?:about|mentioning)|cases about)\s+(.+?)\??$/));
+  const quoted=search&&/["“”]/.test(search[1]);
+  let phrase="";
+  if(quoted&&!defect){
+    const match=search[1].match(/^(?:"([^"“”]+)"|“([^"“”]+)”)[?!.]*$/u);
+    phrase=(match?.[1]||match?.[2]||"").normalize("NFC");
+    if(!/\p{L}/u.test(phrase)||phrase.trim()!==phrase)
+      return answer("Put one complete phrase in double quotes, for example: find “sign in”.");
+  }
+  // Only explicitly quoted v-prefixed releases may contain dotted numeric parts.
+  const numericCheck=quoted?phrase.replace(/\bv\d{1,4}(?:\.\d{1,4}){1,3}\b/g," "):q;
+  if(/\b\d+\b/.test(numericCheck)) return unknown();
+  const comparison=words.match(/^(?:show|list|which) (?:cases|srs) (?:(?:(?:are )?in|have evidence (?:in|from)) both (?:snapshots|sources)|(?:are )?(?:only in (adoptiq|tactrack)|in (adoptiq|tactrack) only))$/);
+  let presence=null;
+  if(comparison){
+    if(!coverage.groups) return caseAnswer("Load both case snapshots before comparing coverage. An unavailable source cannot establish absence.",[],"",["Show cases"]);
+    const group=comparison[1]||comparison[2]||"both";
+    const label={both:"In both snapshots",adoptiq:"AdoptIQ only",tactrack:"TACTrack only"}[group];
+    presence={rows:coverage.groups[group],summary:label+" · Loaded snapshots only. Dates and coverage can differ. "};
+  }
+  const filter=presence||historyStatusFilter(report,words,exactStatus)||historyTitleFilter(report,words);
+  const pick=(list,topic="",related=false,transfer=false)=>{
+    const newest=row=>row.observations.reduce((date,o)=>date>o.date?date:o.date,"");
+    if(!topic) list=[...list].sort((a,b)=>newest(b).localeCompare(newest(a))||a.sr.localeCompare(b.sr));
+    if(!report.cases.length) return caseAnswer(coverage.available?
+      "The loaded snapshots contain 0 SRs for this review. Other history may be missing. Check case coverage.":
+      "No case snapshot was available to search. Check case coverage.");
+    if(filter?.counts&&!list.length) return caseAnswer(filter.summary+
+      "No reviewed SR found in these titles. Missing coverage can hide other cases.",
+      ["Snowflake · "+report.account+" · read "+report.warehouse_as_of+" · "+filter.kind+" titles"],"",["Show cases"]);
+    if(filter&&!list.length) return caseAnswer(filter.summary+
+      (filter.exact?"No exact match. Check capitalization and spacing. ":"No cases in this group. ")+
+      "Missing coverage can hide other cases.",
+      [],"",filter.offerReview?["Review case statuses"]:["Show cases"]);
+    if(related&&!list.length) return caseAnswer("No related case found for "+topic+". Check coverage and try different terms.");
+    if(!list.length) return caseAnswer("No matching case in the available observations. Missing coverage can hide other cases.");
+    const n=list.length;
+    const describe=(r,o)=>{
+      if(presence||filter?.counts) return o.source+" ["+o.reference+"] · "+o.date+
+        (report.stale?.includes(o.source)?" · Stale source":"")+" · case identity only";
+      if(filter){
+        const latest=o.date===r.state.latest;
+        return [latest?"Latest date":"Earlier",o.source+" ["+o.reference+"]",o.date,
+          report.stale?.includes(o.source)?"Stale source":"",o.status?.trim()||"Status unknown"].filter(Boolean).join(" · ");
+      }
+      const label=!r.best?"":r.best.observation!==o?"Other evidence":
+        related?"Related cues · "+r.best.via.join(" + "):
+        r.best.via.length?"Related wording · "+r.best.via.join(", "):"Direct match";
+      const fields=historyFields.filter(key=>o[key]).map(key=>{
+        const cues=r.best?.observation===o?r.best.cues.get(key):null;
+        const name=key[0].toUpperCase()+key.slice(1);
+        return name+(cues?" (matched "+cues.join(", ")+")":"")+" · "+o[key];
+      });
+      return [label,o.source+" ["+o.reference+"]",o.date,
+        report.stale?.includes(o.source)?"Stale source":"",
+        o.status||"Status unknown",...fields].filter(Boolean).join(" · ");
+    };
+    const pageAt=start=>{
+      if(!Number.isSafeInteger(start)||start<0||start>=n||start%6) return null;
+      const shown=list.slice(start,start+6);
+      const indirect=related||shown.some(r=>r.best?.via.length);
+      const newer=shown.filter(r=>r.best&&newest(r)>r.best.date);
+      const notice=newer.length?"Newer evidence available for "+newer.map(r=>"SR "+r.sr).join(", ")+". ":"";
+      const split=shown.some(r=>r.best?.split);
+      const range=shown.length===1?"Case "+(start+1):"Cases "+(start+1)+"–"+(start+shown.length);
+      const scope=retry?"Broader search · Only this term was searched. Other terms from the original question were dropped. ":"";
+      const result=caseAnswer(scope+(filter?filter.summary+"Choose an SR for details. ":defect?"Defect mentions · "+defect+" · ":related?"Possible leads for "+topic+" · ":topic?(quoted?"Exact phrase “":"Matched case text “")+topic+"” · ":"")+n+" distinct "+(n===1?"case":"cases")+" in this view. "+
+        (n>6?(shown.length===6?"Showing six. ":"")+range+" of "+n+" loaded matches. ":"")+
+        (defect?"Choose an SR. A mention does not establish the cause. ":related?"Review the evidence and choose an SR. These cues can describe different issues. ":indirect?"Related wording included. Choose an SR to check its evidence. ":retry?"Choose an SR to check its evidence. ":"")+
+        notice+(split?"Some terms matched across separate fields. ":"")+
+        (topic?"A mention can include a denial. ":"")+"Multiple sources for an SR do not establish recurrence.",
+        shown.map(r=>"SR "+r.sr+" · "+(!filter?.exact&&r.state?.reasons.length?r.state.reasons.join(", ")+" · ":"")+historyOrdered(r).map(o=>describe(r,o)).join(" / ")),
+        n===1&&!indirect&&!defect&&!filter&&!retry?shown[0].sr:"",shown.map(r=>"SR "+r.sr));
+      if(filter?.counts){
+        result.citations.unshift("Snowflake · "+report.account+" · read "+report.warehouse_as_of+
+          " · stored "+filter.kind+" titles mentioning each case\n"+
+          shown.map(r=>"SR "+r.sr+" · "+filter.counts.get(r.sr)).join("\n"));
+        result.leadScope="Stored "+filter.kind+" title mention only. Choose Check stored titles to inspect the wording.";
+      }
+      if(presence) result.leadScope=presence.summary;
+      if(filter?.offerReview) result.suggestions=[...result.choices,"Review case statuses"];
+      result.observationDates=shown.map(row=>historyDateLine(report,row));
+      // Carry only the opted-in term or concept label, never the missed query.
+      if(retry) result.leadScope="Broader search · Only “"+topic+"” was searched. Other terms were dropped.";
+      if(related){
+        result.leadScope="Related lead · "+topic+" only. Other details may differ.";
+        // Persist a short reference, never the query or the case text.
+        result.matchRefs={};
+        for(const {sr,best} of shown){
+          const o=best.observation;
+          result.matchRefs[sr]="Matched "+best.field+" · "+o.source+" ["+o.reference+"] · "+o.date+
+            (report.stale?.includes(o.source)?" · Stale source":"");
+        }
+        if(transfer){
+          result.transferRefs={};
+          const warning="Transfer was not required. Check the type and timing in the cited passage.";
+          result.text+=" "+warning;
+          result.leadScope+=" "+warning;
+          const others=[];
+          for(const row of shown){
+            if(!row.best.timing){others.push("SR "+row.sr);continue;}
+            const o=row.best.observation;
+            const ref="Transfer timing wording · "+o.date+" · "+o.source+" ["+o.reference+"]";
+            result.transferRefs[row.sr]=ref;
+            result.text+="\nSR "+row.sr+" · "+ref;
+          }
+          if(others.length) result.text+="\nTiming unclear in matched passage · "+others.join(", ");
+        }
+        for(const row of shown){
+          if(!row.correction) continue;
+          result.corrections??={};
+          result.corrections[row.sr]=row.correction;
+          result.text+="\nSR "+row.sr+" · "+row.correction;
+        }
+        const tentative=shown.filter(r=>r.best?.tentativeCause).map(r=>r.sr);
+        if(tentative.length){
+          result.tentative=tentative;
+          result.text+=" Cause unverified for "+tentative.map(sr=>"SR "+sr).join(", ")+".";
+        }
+      }
+      result.caseList=true;
+      if(n>6){
+        result.page={start,total:n,pageAt};
+      }
+      return result;
+    };
+    return pageAt(0);
+  };
+  if(filter) return pick(filter.rows);
+  if(defect) return pick(historyMatches(report.cases,defect,historyDefectMention).hits,defect);
+  if(quoted) return pick(historyMatches(report.cases,phrase,historyLiteral).hits,phrase);
+  if(search) {
+    const topic=search[1].replace(/[?!.]+$/,"").trim();
+    if(!topic) return unknown();
+    // Filter-like syntax is unsupported. Tokenizing it would discard exclusions.
+    if(/(?:^|\s)(?:[-−]\S|[\p{L}]+:\S)/u.test(topic))
+      return answer("Use plain search terms or one quoted phrase. Filters and exclusions are not supported here.");
+    const {hits,suggestions}=historyMatches(report.cases,topic);
+    if(!hits.length&&historyUnsafeToBroaden(historyCueText(topic))){
+      const miss=pick(hits,topic);
+      miss.text+=" No broader search suggested because removing words could change the meaning.";
+      return miss;
+    }
+    const pair=!hits.length&&!/[\d.!?;\n]/.test(topic)?historyConcepts(topic):null;
+    const result=pick(hits,topic);
+    if(pair&&report.cases.length){
+      // Probe to the first eligible case. Only the active control can resume
+      // the local iterator. No case data is rendered or serialized on a miss.
+      const leads=historyRelated(report.cases,pair);
+      const first=leads.next();
+      if(!first.done){
+        result.explore=pair.label;
+        let ranked;
+        result.openRelated=()=>{
+          ranked??=[first.value,...leads].sort((a,b)=>historyLeadRank(a.best,b.best)||a.sr.localeCompare(b.sr));
+          return pick(ranked,pair.label,true,pair.transfer);
+        };
+        if(explore) return result.openRelated();
+        result.text+=" Explore just the service and symptom below. Other details may differ.";
+        if(pair.transfer) result.text+=" Related results can include calls without a transfer.";
+      } else {
+        result.text+=" No related case found for "+pair.label+" in this review.";
+      }
+    }
+    if(suggestions.length){
+      result.text+=" Each Find button searches only that term and drops the others.";
+      result.keywordRetry=true;
+      result.suggestions=suggestions;
+    }
+    return result;
+  }
+  if(/^(?:list cases|show cases|how many (?:distinct )?cases|what cases are here|show case history)[?.! ]*$/.test(q))
+    return pick(report.cases);
+  if(/\b(why|cause|caused|because|reason)\b/.test(q))
+    return answer("This review cannot establish cause. Check the dated evidence with the service manager.",[],"",["Show cases","Show barriers"]);
+  if(/\b(?:pulse|plans?|barriers?)\b/.test(words)){
+    const topics=historyAccountTopics(words);
+    if(!topics && /\b(?:overdue|due|follow[ -]?up|urgent|urgency|priority)\b/.test(words))
+      return answer("Stored titles cannot establish due dates, priority or required follow-up. Check owners, dates and progress in CSConsole.",
+        [],"",["Show open plans","Show barriers"]);
+    if(!topics) return answer("Ask for the stored pulse or open titles in this review. I can’t verify live status, ownership or additional filters here.",
+      [],"",["What is the pulse?","Show open plans","Show barriers"]);
+    const fields={
+      pulse:["Pulse",[report.pulse]],
+      plans:["Open plans",report.plans],
+      barriers:["Open barriers",report.barriers]
+    };
+    const lines=topics.map(key=>{
+      const [name,values]=fields[key];
+      const titles=values.filter(value=>value?.trim());
+      const missing=titles.length<values.length?" (some values missing)":"";
+      return name+" · "+(titles.length?titles.join(" / ")+missing:"No value returned in this review");
+    });
+    return answer("Snowflake read "+report.warehouse_as_of+" · "+report.account+"\n"+lines.join("\n")+
+      "\nOnly records in this review are shown. The read date does not establish source freshness. Verify current status in CSConsole.",
+      ["Snowflake · "+report.account+" · read "+report.warehouse_as_of], "", ["Show cases",
+        ...topics.filter(key=>key!=="pulse").map(key=>"Which cases are mentioned in open "+key+"?")]);
+  }
+  const intent=/^(?:is this (?:case|sr) (?:already )?tracked|what is already tracked|check stored titles)$/.test(words) ? "tracking" : historyIntent(words);
+  if(!intent) return unknown();
+  if(!focus) return answer("Choose an SR first so I can answer about the right case.",[],"",["Show cases"]);
+  return selected(focus,intent);
+}
+
+// Compare dated observations of one already selected SR. Dates have day precision.
+function historyCaseEvidence(row,stale,question) {
+  const obs=historyOrdered(row);
+  const fields=[["status","status"],["problem","summary"],["impact","impact"],["resolution","resolution"]];
+  const read=(o,key)=>(o[key]||"").trim();
+  const source=o=>o.source+" ["+o.reference+"] · "+o.date+(stale.includes(o.source)?" · Stale source":"");
+  const cites=obs.map(o=>[source(o),...fields.map(([key,label])=>
+    label+" · "+(read(o,key)||"Not returned"))].join("\n"));
+  const sameDay=new Map(),across=[],partial=[],comparable=[];
+  const latest=obs.at(-1)?.date;
+  const availability=new Map();
+  for(const [key,label] of fields){
+    const values=new Set(),days=new Map();
+    let count=0;
+    for(const o of obs){
+      const value=read(o,key);
+      if(!value) continue;
+      count++;
+      values.add(value);
+      if(!days.has(o.date)) days.set(o.date,new Set());
+      days.get(o.date).add(value);
+    }
+    // Observations are date-sorted. A field's last appearance can predate the SR's.
+    const last=[...days.keys()].at(-1);
+    const detail=!last?"Not returned":count+" of "+obs.length+(obs.length===1?" observation · ":" observations · ")+
+      (last===latest?"Last seen "+last:"Older evidence only · "+last);
+    availability.set(key,{count,last,detail});
+    if(count>1) comparable.push(label);
+    if(count&&count<obs.length) partial.push(label);
+    if(values.size>1&&days.size>1){
+      const sets=new Set([...days.values()].map(items=>JSON.stringify([...items].sort())));
+      if(sets.size>1) across.push(label);
+    }
+    for(const [day,items] of days){
+      if(items.size<2) continue;
+      if(!sameDay.has(day)) sameDay.set(day,[]);
+      sameDay.get(day).push(label);
+    }
+  }
+  const lines=["SR "+row.sr+" · Historical observations"];
+  // Status questions compare dates, never source priority or insertion order.
+  // Keep missing newest fields visible rather than promoting an older status.
+  if(question==="status"){
+    const {lastDay,populated,values}=historyStatusSet(obs,stale);
+    if(latest) lines.push("Latest observation date · "+latest);
+    if(!values.size) lines.push("No status reported on the latest date.");
+    if(values.size>1) lines.push("Conflicting statuses on the latest date. Order unknown.");
+    if(values.size&&populated.length<lastDay.length) lines.push("Some observations on this date omit status.");
+    if(populated.length&&populated.every(o=>stale.includes(o.source)))
+      lines.push("Only stale sources report a status on this date.");
+    const statusLine=o=>source(o)+" · "+(read(o,"status")||"Status unknown");
+    lines.push(...lastDay.map(statusLine));
+    const prior=obs.filter(o=>o.date!==latest);
+    if(prior.length) lines.push("Earlier observations",...prior.map(statusLine));
+    lines.push("A recorded status cannot verify a fix. Verify live status separately.");
+    return finish();
+  }
+  if(sameDay.size||across.length) lines.push("Sources differ. Check the dated evidence.");
+  for(const [date,labels] of sameDay){
+    lines.push(date+" · Different "+labels.join(", ")+" values on the same day. Order unknown.");
+  }
+  if(across.length) lines.push("Different values across dates · "+across.join(", ")+".");
+  if(partial.length) lines.push("Missing from some observations · "+partial.join(", ")+".");
+  const intent=question==="impact"||question==="resolution"?question:"";
+  if(question==="fields"){
+    if(latest) lines.push("Latest observation · "+latest);
+    for(const [key,label] of fields){
+      lines.push(label[0].toUpperCase()+label.slice(1)+" · "+availability.get(key).detail);
+    }
+    lines.push("Counts include populated fields only. A resolution entry does not verify a fix.");
+  } else if(question==="recurrence"){
+    lines.push("These observations concern one SR. A repeat incident is unverified. Search for related cases by topic.");
+  } else {
+    if(intent&&availability.get(intent).count){
+      const field=availability.get(intent);
+      if(field.last!==latest) lines.push("Older evidence only · "+intent+" last seen "+field.last+". Latest observation · "+latest+".");
+      if(intent==="resolution"){
+        const notes=obs.filter(o=>read(o,"resolution"));
+        const providers=[...new Set(notes.map(o=>o.source))].sort();
+        const variants=new Set(notes.map(o=>read(o,"resolution")));
+        if(providers.length===1) lines.push("Resolution notes from "+providers[0]+" only.");
+        if(notes.every(o=>stale.includes(o.source))) lines.push("Only stale sources supplied resolution notes.");
+        if(variants.size>1) lines.push("Resolution notes differ. Compare the dates and actions before reusing a fix.");
+        else if(notes.length>1) lines.push("Same wording in multiple observations. Copies may describe one action.");
+        lines.push("A resolution entry does not verify a fix.");
+      }
+    } else if(intent){
+      lines.push(intent==="impact"?"No separate impact field was returned.":
+        "No documented resolution field was returned. A closed status alone cannot establish a fix.");
+    }
+    if(!intent&&obs.length===1) lines.push("Only one observation. No comparison available.");
+    if(!intent&&obs.length>1&&!sameDay.size&&!across.length)
+      lines.push(comparable.length?"Matching populated fields · "+comparable.join(", ")+".":"No shared populated fields to compare.");
+    for(const o of obs){
+      lines.push(source(o)+" · "+(read(o,"status")||"Status unknown"));
+      if(intent){
+        lines.push((intent==="impact"?"Impact":"Resolution")+" · "+(read(o,intent)||"Not returned"));
+      } else {
+        const summary=read(o,"problem");
+        lines.push(summary.length>200?summary.slice(0,199)+"…":summary||"Summary unavailable");
+      }
+    }
+  }
+  lines.push("Verify live status separately.");
+  function finish(){
+    const choices=["What changed?"];
+    if(question!=="status") choices.push("Latest recorded status");
+    if(availability.get("impact").count) choices.push("Show impact");
+    if(availability.get("resolution").count) choices.push("Show resolution");
+    choices.push("Which fields are available?","Has this happened before?","Check stored titles");
+    return {text:lines.join("\n"),citations:cites,next:row.sr,choices};
+  }
+  return finish();
+}
+
+function mountHistoryChat(panel, report, epoch, fictional) {
+  let focus="",browse=null,leadScope="";
+  const coverage=historyCoverage(report);
+  const card=el("section","qa-card history-chat");
+  const until=Date.now()+300000;
+  const live=()=>epoch===historyEpoch && card.isConnected && !document.hidden && Date.now()<until;
+  const log=el("div","qa-output");
+  log.setAttribute("aria-live","polite");
+  const suggestions=el("div","preset-bar");
+  const form=el("div","qa-input-row");
+  function dropSelection(){focus="";leadScope="";browse=null;suggest([]);}
+  const editor=questionEditor("Ask about this history",historyLimit,invalid=>{
+    if(invalid) dropSelection();
+    else suggestions.querySelectorAll(".history-explore,.history-retry").forEach(b=>b.remove());
+  });
+  const {input}=editor;
+  input.placeholder="Enter an SR or try “find login”";
+  const button=(name,click)=>{
+    const b=el("button","btn-secondary btn-sm",name);
+    b.type="button"; b.onclick=click;
+    return b;
+  };
+  const send=button("Ask",()=>ask(input.value));
+  send.className="btn-primary";
+  const reset=button("Clear conversation",()=>{
+    dropSelection();log.replaceChildren();editor.clear();input.focus();
+  });
+  const context=el("p","muted");
+  function suggest(choices,retry=false) {
+    context.textContent=focus?"Follow-ups apply to SR "+focus:"Select a case or ask about the account.";
+    suggestions.replaceChildren();
+    for(const choice of choices.length?choices:["Show cases","Show open cases","Show closed cases","Show open plans","What is the pulse?","Show barriers"]){
+      const control=action(choice,()=>ask(choice,{retry,fromList:/^SR [0-9]{9}$/.test(choice)}));
+      if(retry) control.classList.add("history-retry");
+      suggestions.append(control);
+    }
+  }
+  function action(label,callback){
+    const control=button(label,()=>{
+      if(live()&&suggestions.contains(control)) callback();
+    });
+    return control;
+  }
+  function ask(text,{openRelated,retry=false,fromList=false}={}){
+    if(!live()) return;
+    if(!editor.check()){dropSelection();input.focus();return;}
+    if(!text.trim()) return;
+    const result=openRelated?openRelated():historyAnswer(report,text,focus,false,coverage,retry);
+    // A follow-up can outlive its result page in the six-turn log.
+    // A new list starts a new search even if it selects the same SR.
+    if(result.caseList||!result.next||!browse?.result.choices.includes("SR "+result.next)) browse=null;
+    // A typed SR is an independent lookup even when the same SR is on screen.
+    // Keep the return path without treating it as a deliberate lead selection.
+    if(result.caseList||!result.next) leadScope="";
+    else if(fromList&&browse&&text==="SR "+result.next){
+      leadScope=browse.result.leadScope||"";
+      if(leadScope&&browse.result.tentative?.includes(result.next)) leadScope+=" Cause unverified.";
+      const match=browse.result.matchRefs?.[result.next];
+      if(leadScope&&match) leadScope+="\n"+match;
+      if(leadScope&&browse.result.transferRefs){
+        leadScope+=browse.result.transferRefs[result.next]?" · Transfer timing wording":" · Timing unclear in matched passage.";
+      }
+      const correction=browse?.result.corrections?.[result.next];
+      if(leadScope&&correction) leadScope+="\n"+correction;
+    } else if(result.next!==focus||text.includes(result.next)) leadScope="";
+    editor.clear();
+    render(text,!!openRelated,result);
+  }
+  function render(text,explore,result,replace=null){
+    focus=result.next;
+    const entry=el("article","qa-item");
+    entry.append(el("strong","",(explore?"Explore related cases · ":"")+text));
+    if(leadScope&&focus) entry.append(el("p","history-answer history-lead",leadScope));
+    entry.append(el("p","history-answer",result.text));
+    if(result.observationDates)
+      entry.append(el("p","history-answer history-dates",result.observationDates.join("\n")));
+    if(result.coverage) entry.append(el("p","history-coverage","Case snapshots · "+result.coverage));
+    if(result.citations.length) {
+      const sources=el("details","history-citations");
+      sources.append(el("summary","","View evidence ("+result.citations.length+")"));
+      for(const source of result.citations) sources.append(el("p","",source));
+      entry.append(sources);
+    }
+    if(replace) replace.remove();
+    present(text,explore,result,entry,!!replace);
+  }
+  function present(text,explore,result,entry,navigating){
+    // Reuse the original article on return, including its evidence disclosure.
+    log.prepend(entry);
+    if(log.children.length>6) log.lastElementChild.remove();
+    if(browse&&!log.contains(browse.entry)) browse=null;
+    suggest(result.suggestions||result.choices,result.keywordRetry);
+    if(result.caseList) browse={text,explore,result,entry};
+    if(result.page){
+      const {start,total,pageAt}=result.page;
+      const move=offset=>{
+        const next=pageAt(offset);
+        if(next&&log.firstElementChild===entry) render(text,explore,next,entry);
+      };
+      if(start>0) suggestions.append(action("Previous cases",()=>move(start-6)));
+      if(start+6<total) suggestions.append(action("Next cases",()=>move(start+6)));
+    } else if(browse&&!result.caseList){
+      suggestions.append(action("Back to results",()=>{
+        if(!browse||!log.contains(browse.entry)) return;
+        focus="";leadScope="";
+        present(browse.text,browse.explore,browse.result,browse.entry,true);
+      }));
+    }
+    if(result.explore){
+      const more=action("Explore related cases · "+result.explore,()=>ask(text,{openRelated:result.openRelated}));
+      more.classList.add("history-explore");
+      suggestions.prepend(more);
+    }
+    if(navigating){
+      entry.tabIndex=-1;
+      entry.focus();
+    } else input.focus();
+  }
+  input.onkeydown=e=>{
+    if(e.key==="Enter" && !e.isComposing) {e.preventDefault();ask(input.value);}
+  };
+  form.append(input,send,reset);
+  card.append(el("h3","","Ask AI · "+report.account),
+    el("p","muted",(fictional?"Fictional example":"Internal account review")+" · Local lookup only. No model calls or history transfers. Last six turns, newest first."),
+    el("p","muted",coverage.summary),
+    el("p","muted","Try “find login” for related wording or find \"sign in\" for an exact phrase. Paste one CSC defect ID to find mentions. Check the date under View evidence."),
+    button("Show case coverage",()=>ask("Show case coverage")),context,suggestions,form,editor.warning,log);
+  suggest([]);
+  panel.append(card);
+}
+
+// Only references generated by manager_review.summarize can connect report rows.
+// Never infer a relationship from a title, description or another review.
+function managerTacRows(rows,sr,code,sharedOnly){
+  const cases=new Map(),defects=new Map(),links=new Map();
+  for(const row of rows){
+    if(row[1]!=="TAC") continue;
+    const id=/^SR ([0-9]{9})$/.exec(row[5])?.[1];
+    if(!id||cases.has(id)) return null;
+    cases.set(id,row);
+  }
+  if(sr) return {hits:cases.has(sr)?[cases.get(sr)]:[],links};
+  for(const row of rows){
+    if(row[1]!=="Shared defect") continue;
+    const key=row[2];
+    const refs=row[5].split(", ");
+    if(!/^CSC[A-Z]{2}[0-9]{5}$/.test(key)||defects.has(key)||
+       refs.length<2||new Set(refs).size!==refs.length||refs.some(id=>!cases.has(id))) return null;
+    defects.set(key,row);
+    links.set(row,refs);
+  }
+  const hits=code?(defects.has(code)?[defects.get(code)]:[]):
+    sharedOnly?[...defects.values()]:[...cases.values(),...defects.values()];
+  return {hits,links};
+}
+
+function managerQuestion(rows, question, compared) {
+  const issue=questionIssue(question,managerLimit);
+  if(issue) return {message:issue,sources:[]};
+  const q=question.trim().toLowerCase().replace(/[?.!]+$/,"").replace(/\s+/g," ");
+  if(rows.some(row=>row[0]!==rows[0][0])) return {message:"Choose one account.",sources:[]};
+  const sr=/^(?:sr *#? *)?([0-9]{9})$/.exec(q)?.[1];
+  const code=/^CSC[a-z]{2}[0-9]{5}$/i.test(question.trim())?question.trim().toUpperCase():"";
+  const topics=[
+    [/^(what changed( this week)?|weekly changes|show changes)$/,
+      ["Weekly change","Due date changed","Became overdue","Action changed","Reported outcome","Newly visible","Date coverage","Comparison gaps"]],
+    [/^(what['’]s overdue|what is overdue|any overdue tasks|overdue actions|show overdue actions)$/,["Overdue"]],
+    [/^(what['’]s due soon|what is due soon|upcoming actions|due soon)$/,["Due today","Next 7 days"]],
+    [/^(what blocks adoption|show barriers|adoption barriers)$/,["Barrier"]],
+    [/^(customer pulse|what is the pulse|show pulse)$/,["Pulse"]],
+    [/^(tac cases|show cases|show tac cases)$/,["TAC","Shared defect"]],
+    [/^(show )?shared defects$/,["Shared defect"]],
+    [/^(coverage|what is missing|show coverage)$/,["Coverage","Comparison gaps"]]
+  ];
+  const match=topics.find(([pattern])=>pattern.test(q));
+  if(!match&&!sr&&!code) return {message:"Choose a suggested question. I can only look up the listed topics in this account’s review.",sources:[]};
+  const kinds=match?.[1]||[];
+  if(kinds.includes("Weekly change") && !compared)
+    return {message:"Load a baseline from seven days earlier and rebuild to compare weeks.",sources:[]};
+  const lookup=sr||code||kinds.includes("Shared defect");
+  const tac=lookup?managerTacRows(rows,sr,code,!kinds.includes("TAC")):null;
+  if(lookup&&!tac) return {message:"Case references are inconsistent. Rebuild this review.",sources:[]};
+  const hits=tac?tac.hits:rows.filter(r=>kinds.includes(r[1]));
+  const warnings=rows.filter(r=>r[1]==="Comparison gaps" ||
+    (r[1]==="Coverage" && r[2]!=="No gaps flagged in supplied fields"));
+  let lead="";
+  if(hits.length){
+    const count=hits.length;
+    if(kinds.includes("Overdue")) lead=count+" overdue action"+(count===1?"":"s")+" observed. Check the owner and next date.";
+    if(kinds.includes("Due today")) lead=count+" observed due today or in the next 7 days. Confirm action ownership.";
+    if(kinds.includes("Barrier")) lead=count+" adoption barrier"+(count===1?"":"s")+" listed. Confirm customer impact and next steps.";
+    if(kinds.includes("Pulse"))
+      lead="Pulse evidence · "+hits[0][2]+". Pulse date · "+hits[0][5]+". Verify current sentiment separately.";
+    if(kinds.includes("TAC")) lead="TAC cases shown in the source · "+hits.filter(r=>r[1]==="TAC").length+".";
+  }
+  if(sr&&hits.length) lead="Recorded TAC case · SR "+sr+". Verify live status separately.";
+  const size=6,total=hits.length;
+  function pageAt(start){
+    if(!Number.isSafeInteger(start)||start<0||start%size||(start&&start>=total)) return null;
+    const end=Math.min(start+size,total);
+    const sources=hits.slice(start,end);
+    for(const warning of warnings) if(!sources.includes(warning)) sources.push(warning);
+    let message=lead||"No matching rows in this review. This does not establish that there are none at source.";
+    if(total>size) message="Showing "+(end===start+1?end:(start+1)+"–"+end)+" of "+total+" matching rows.";
+    else if(total&&!lead) message=total+" matching "+(total===1?"row":"rows")+" in this review.";
+    if(tac&&!sr){
+      if(code||!kinds.includes("TAC")) message+=" Only defects shared by multiple SRs appear here.";
+      if(sources.some(row=>tac.links.has(row))) message+=" A shared reference does not establish common cause.";
+    }
+    if(warnings.length) message+=" Review the coverage limits below.";
+    const result={message,sources};
+    if(tac&&!sr) result.links=tac.links;
+    if(total>size) result.page={start,end,total,size,pageAt};
+    return result;
+  }
+  return pageAt(0);
+}
+
+function mountManagerQuestions(body,report,entries,live,compared,button) {
+  const card=el("section","qa-card history-chat manager-questions");
+  const id=report.id;
+  card.dataset.snapshot=id;
+  const picker=el("select","");
+  picker.setAttribute("aria-label","Question account");
+  for(const [name] of report.decisions) picker.add(new Option(name,name));
+  const suggestions=el("div","preset-bar");
+  const form=el("div","qa-input-row");
+  const log=el("div","qa-output");
+  log.setAttribute("aria-live","polite");
+  const editor=questionEditor("Ask this report",managerLimit,()=>log.replaceChildren());
+  const {input}=editor;
+  input.placeholder="Ask a question or enter an SR or shared CSC ID";
+  function reset(){log.replaceChildren();editor.clear();}
+  picker.onchange=reset;
+  function valid(name,rows){
+    if(!card.isConnected || !live()) return false;
+    if(id!==card.dataset.snapshot || name!==picker.value || !rows.length ||
+       !rows.every(row=>{
+         const entry=entries.get(row);
+         return entry && body.contains(entry.node) && !entry.node.hidden &&
+           !entry.details.hidden && entry.details.contains(entry.node) &&
+           entry.node.textContent===entry.text;
+       })){
+      reset();
+      log.textContent="Evidence changed. Rebuild this review.";
+      return false;
+    }
+    return true;
+  }
+  function ask(question) {
+    if(!editor.check()){log.replaceChildren();input.focus();return;}
+    const name=picker.value;
+    const rows=report.rows.filter(row=>row[0]===name);
+    reset();
+    if(!valid(name,rows)) return;
+    show(name,rows,question,managerQuestion(rows,question,compared));
+  }
+  function show(name,rows,question,result,{navigating=false,origin=null,restore=null}={}){
+    const answer=el("article","qa-item");
+    let trigger=null;
+    answer.append(el("strong","",name+" · "+question.trim()),
+      el("div","muted","Report day · "+report.day),el("p","",result.message));
+    if(origin){
+      answer.append(button("Back to findings",()=>{
+        if(!log.contains(answer)||!valid(name,rows)) return;
+        // Render fresh controls. Never reconnect listeners from a prior answer.
+        show(name,rows,origin.question,origin.result,{navigating:true,restore:origin});
+      }));
+    }
+    if(result.page){
+      const {start,end,total,size,pageAt}=result.page;
+      const controls=el("div","preset-bar");
+      function move(offset){
+        if(!log.contains(answer)||!valid(name,rows)) return;
+        const page=pageAt(offset);
+        if(page) show(name,rows,question,page,{navigating:true});
+      }
+      if(start) controls.append(button("Previous findings",()=>move(start-size)));
+      if(end<total) controls.append(button("Next findings",()=>move(end)));
+      answer.append(controls);
+    }
+    for(const row of result.sources){
+      const {node,details}=entries.get(row);
+      const [,kind,title,owner,detail,ref]=row;
+      const item=el("div","manager-citation");
+      item.append(el("strong","",kind+" · "+title),el("div","",detail),
+        el("small","muted","Owner · "+owner+" / Source · "+ref),
+        button("View evidence",()=>{
+          if(!log.contains(answer)||!valid(name,rows)) return;
+          details.open=true;
+          node.tabIndex=-1;
+          node.focus();
+          node.scrollIntoView({block:"center"});
+        }));
+      const refs=result.links?.get(row);
+      if(refs){
+        const actions=el("div","preset-bar");
+        for(const sr of refs.slice(0,6)){
+          const jump=button("Show SR "+sr,()=>{
+            if(!log.contains(answer)||!valid(name,rows)) return;
+            const query="SR "+sr;
+            show(name,rows,query,managerQuestion(rows,query,compared),{
+              origin:{question,result,row,sr}
+            });
+            input.focus();
+          });
+          // A case can occur under several shared defects on the same page.
+          if(restore?.row===row&&restore.sr===sr) trigger=jump;
+          actions.append(jump);
+        }
+        if(refs.length>6) actions.append(el("small","muted","Enter any other listed SR above."));
+        item.append(actions);
+      }
+      answer.append(item);
+    }
+    log.replaceChildren(answer);
+    if(trigger) trigger.focus();
+    else if(navigating){
+      answer.tabIndex=-1;
+      answer.focus();
+    }
+  }
+  for(const q of ["What changed?","What’s overdue?","What’s due soon?","What blocks adoption?","Customer pulse","TAC cases","Shared defects","Coverage"])
+    suggestions.append(button(q,()=>ask(q)));
+  input.onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing){e.preventDefault();ask(input.value);}};
+  form.append(input,button("Ask report",()=>ask(input.value)),button("Clear answer",reset));
+  card.append(el("h3","","Ask this report"),el("p","muted","Internal · "+report.day+" · "+id+" · Local lookup in the selected account. No model or network requests."),
+    picker,suggestions,form,editor.warning,log);
+  body.append(card);
+}
+"""

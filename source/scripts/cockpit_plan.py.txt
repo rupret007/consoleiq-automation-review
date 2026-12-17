@@ -2,11 +2,14 @@
 
 import hashlib
 import json
+import math
+import re
 from pathlib import Path
 
 from scripts import real_run_kit as kit
 from scripts.browser_workflow import Stop, require
 from scripts.plan_review import expected_plan, unique_keys
+from scripts.record_cards import read_fields
 
 
 class ReviewError(ValueError):
@@ -22,48 +25,186 @@ def baseline_request(account, aid):
         "barriers (record_id, title, status, product, description, reason, sr_numbers, defect_ids), pulses (product, color, period, category, comment, submitted_by, submission_date), "
         "templates, root_causes, products and owned_products as lists of names. "
         "Use exact stored values. Use empty lists only for verified empty results. "
-        "If any list is unavailable, ambiguous or partial, set complete=false and truncated=true."
+        "If any list is unavailable, ambiguous or partial, set complete=false and truncated=true. "
+        "If one JSON object is unavailable, use one plain Account Baseline card. "
+        "Use each label once on its own line followed by a colon and value. "
+        "Account and Account ID are plain text. Complete and Truncated are lowercase true or false. "
+        "Plans, Barriers, Pulses, Templates, Root Causes, Products and Owned Products each require "
+        "a single-line JSON array with the same fields. No other labels, links, tables or commentary."
     )
 
 
-def read_baseline(reply, account, aid):
-    text = reply.strip()
-    if text.startswith("\x60\x60\x60json\n") and text.endswith("\n\x60\x60\x60"):
-        text = text[8:-4]
-    message = "Incomplete account lookup. Check all pages, identity, products and templates. Nothing staged."
+BASELINE_HINTS = {
+    "BASELINE_FORMAT": "Expected one JSON object or one complete Account Baseline card. Check the format locally.",
+    "BASELINE_FIELDS": "Check all required account lists and record fields, including nested account identities.",
+    "BASELINE_IDENTITY": "Stop and verify the exact test account name and ID in both assistants.",
+    "BASELINE_COVERAGE": "Check all pages. Require complete=true and truncated=false. Never fill in missing flags.",
+    "BASELINE_CATALOG": "Check that owned products and templates are available as nonempty lists of names.",
+    "BASELINE_IDS": "Check for missing, invalid or repeated plan or barrier IDs. Verify the records before continuing.",
+}
+
+
+class BaselineStop(Stop):
+    """Only fixed local codes and hints may leave the account reader."""
+
+    def __init__(self, code):
+        super().__init__(BASELINE_HINTS[code] + " Nothing staged.")
+        self.code = code
+
+
+def _finite_number(token):
+    number = float(token)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite number")
+    return number
+
+
+def reply_object(reply, *, fenced=False):
+    # Normalize only the wrapper. Never extract JSON from surrounding prose.
+    if not isinstance(reply, str):
+        raise Stop("Expected one JSON object.")
+    text = reply.strip(" \t\r\n")
+    marker = "\x60" * 3
+    if fenced and (not text.startswith(marker) or text.count(marker) != 2):
+        raise Stop("Expected a single JSON fence.")
+    if text.startswith(marker):
+        opening, _, rest = text.partition("\n")
+        body, separator, closing = rest.rpartition("\n")
+        if (
+            not separator
+            or opening.rstrip(" \t\r").lower() != marker + "json"
+            or closing.strip(" \t") != marker
+        ):
+            raise Stop("Expected one JSON object.")
+        text = body
+    return _json_value(text, dict)
+
+
+def _json_value(text, expected):
     try:
-        data = json.loads(text, object_pairs_hook=unique_keys)
-        require(
-            isinstance(data, dict)
-            and data.get("account_id") == aid
-            and data.get("complete") is True
-            and data.get("truncated") is False,
-            message,
+        data = json.loads(
+            text,
+            object_pairs_hook=unique_keys,
+            parse_constant=_finite_number,
+            parse_float=_finite_number,
         )
+        if not isinstance(data, expected):
+            raise TypeError
+        # An escaped lone surrogate cannot be written to a UTF-8 run file.
+        json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, TypeError, Stop, RecursionError) as exc:
+        raise Stop("Invalid structured response.") from exc
+    return data
+
+
+_LISTS = (*kit.BASELINE_LISTS, "owned_products")
+_ALLOWED = {"account", "account_id", "complete", "truncated", *_LISTS}
+
+
+def _account_reply(reply):
+    # Select one grammar before parsing. A failed JSON decode must never fall
+    # through to extracting a card from the same response.
+    if not isinstance(reply, str):
+        raise Stop("Expected text.")
+    text = reply.strip(" \t\r\n")
+    if not text.startswith(("Account Baseline", "**Account Baseline")):
+        return reply_object(text)
+    head, *lines = text.replace("\r\n", "\n").split("\n")
+    require(head in ("Account Baseline", "**Account Baseline**"), "Invalid heading.")
+    require(all(not kit.has_bad_chars(line) for line in lines), "Unexpected control.")
+    fields = read_fields([line for line in lines if line])
+    require(fields.keys() == _ALLOWED, "Unexpected field set.")
+    data = {key: fields[key] for key in ("account", "account_id")}
+    for flag in ("complete", "truncated"):
+        data[flag] = _json_value(fields[flag], bool)
+    for key in _LISTS:
+        data[key] = _json_value(fields[key], list)
+    return data
+
+
+def read_baseline(reply, account, aid, *, links=()):
+    try:
+        require(not links, "Unexpected links.")
+        data = _account_reply(reply)
+        require(data.keys() <= _ALLOWED, "Unexpected metadata.")
+    except Stop as exc:
+        raise BaselineStop("BASELINE_FORMAT") from exc
+    if data.get("account") != account or data.get("account_id") != aid:
+        raise BaselineStop("BASELINE_IDENTITY")
+    if data.get("complete") is not True or data.get("truncated") is not False:
+        raise BaselineStop("BASELINE_COVERAGE")
+    for key in ("owned_products", "templates", "root_causes", "products"):
+        values = data.get(key)
+        if (
+            not isinstance(values, list)
+            or (key in ("owned_products", "templates") and not values)
+            or not all(
+                isinstance(s, str) and s.strip() and kit.clean_ok(s) for s in values
+            )
+        ):
+            raise BaselineStop("BASELINE_CATALOG")
+    plans = data.get("plans")
+    if not isinstance(plans, list) or not all(isinstance(p, dict) for p in plans):
+        raise BaselineStop("BASELINE_FIELDS")
+    ids = [p.get("record_id") for p in plans]
+    if not all(isinstance(i, str) and kit.clean_ok(i) for i in ids) or len(
+        set(ids)
+    ) != len(ids):
+        raise BaselineStop("BASELINE_IDS")
+    try:
         base = kit.validate_baseline(data, account)
-        for key in ("owned_products", "templates"):
-            require(
-                base.get(key)
-                and all(
-                    isinstance(s, str) and s.strip() and kit.clean_ok(s)
-                    for s in base[key]
-                ),
-                message,
-            )
-        for row in base["plans"]:
-            require(
-                isinstance(row.get("status"), str)
-                and row["status"].strip()
-                and isinstance(row.get("description"), str)
-                and all(
-                    isinstance(row.get(k), list) for k in ("sr_numbers", "defect_ids")
-                ),
-                message,
-            )
-        require(all(isinstance(row, dict) for row in base["pulses"]), message)
-        return base
     except (ValueError, TypeError, kit.KitError, KeyError) as exc:
-        raise Stop(message) from exc
+        raise BaselineStop("BASELINE_FIELDS") from exc
+    seen = set(ids)
+    for collection in ("plans", "barriers", "pulses"):
+        for row in base[collection]:
+            if not isinstance(row, dict):
+                raise BaselineStop("BASELINE_FIELDS")
+            if collection == "barriers":
+                rid = row.get("record_id")
+                if not isinstance(rid, str) or not kit.clean_ok(rid) or rid in seen:
+                    raise BaselineStop("BASELINE_IDS")
+                seen.add(rid)
+            _check_row(row, collection)
+    return base
+
+
+def _check_row(row, collection):
+    if (
+        row.get("complete", True) is not True
+        or row.get("truncated", False) is not False
+        or row.get("items_complete", True) is not True
+        or row.get("has_more", False) is not False
+    ):
+        raise BaselineStop("BASELINE_COVERAGE")
+    if "items" in row and (
+        not isinstance(row["items"], list)
+        or not all(isinstance(item, dict) for item in row["items"])
+    ):
+        raise BaselineStop("BASELINE_FIELDS")
+    required = {
+        "plans": ("product", "title", "status", "target_date"),
+        "barriers": ("product", "title", "status", "reason"),
+        "pulses": ("product", "period", "color", "submission_date", "submitted_by"),
+    }[collection]
+    if not all(isinstance(row.get(k), str) and row[k].strip() for k in required):
+        raise BaselineStop("BASELINE_FIELDS")
+    if collection == "pulses":
+        valid = kit.parse_date(row["submission_date"]) and all(
+            isinstance(row.get(k), str) for k in ("category", "comment")
+        )
+    else:
+        valid = (
+            (collection != "plans" or kit.parse_date(row["target_date"]))
+            and isinstance(row.get("description"), str)
+            and all(
+                isinstance(row.get(k), list)
+                and all(isinstance(ref, str) and ref.strip() for ref in row[k])
+                for k in ("sr_numbers", "defect_ids")
+            )
+        )
+    if not valid:
+        raise BaselineStop("BASELINE_FIELDS")
 
 
 def digest(value):
@@ -94,12 +235,18 @@ def verify_review(run, msg, account, aid):
     ws, we = saved["window"]
     require(msg["id"] == f"CockpitPlan@{kit.acct_key(account)}@{ws}@{we}", reason)
     current = PlanReview(run, account, aid, ws, we)
+    if "sequence" in saved:
+        require(saved["sequence"] == current.sequence, reason)
+    else:
+        current.sequence = None  # Pre-sequence decisions remain readable.
     current.approved = saved["approved"]
     current.text = msg["text"]
     require(
         saved["source"] == current.source and saved["digest"] == current.fingerprint(),
         reason,
     )
+    current.seal = saved["digest"]
+    return current
 
 
 def field(value):
@@ -110,6 +257,81 @@ def field(value):
     ):
         raise ReviewError("Fill each required field with plain, single-line text.")
     return value.strip()
+
+
+def references(text):
+    plain = re.findall(r"\b(?:[0-9]{9}|csc[a-z]{2}[0-9]{5})\b", text.casefold())
+    return set(plain).union(re.findall(r"(?i)\bSR([0-9]{9})\b", text))
+
+
+def _source_fields(row):
+    return tuple(
+        str(row.get(k, "")) for k in ("title", "summary", "source_ref", "next_step")
+    )
+
+
+def context(row):
+    return " ".join(_source_fields(row))
+
+
+def proposals(rows, plans):
+    """One partition of a validated account window. No transitive joins."""
+    index = {}
+    for plan in plans:
+        if plan.get("status", "").strip().casefold().startswith("closed"):
+            continue
+        keys = references(
+            " ".join(
+                str(plan.get(k, ""))
+                for k in ("title", "description", "sr_numbers", "defect_ids")
+            )
+        )
+        keys.add("title:" + plan["title"].strip().casefold())
+        for key in keys:
+            index.setdefault(key, set()).add(plan["title"])
+    groups = {}
+    for row in sorted(rows, key=lambda r: (r["date"], r.get("time", ""), r["id"])):
+        # "SR" at the end of a title cannot label an unrelated number
+        # at the start of a summary. Keep weak matches for duplicate review.
+        refs, strong = set(), set()
+        for value in _source_fields(row):
+            refs.update(references(value))
+            strong.update(re.findall(r"(?i)\bSR[\s:#-]*([0-9]{9})\b", value))
+        strong.update(
+            k
+            for k in refs
+            if k.startswith("csc") or k == row.get("source_ref", "").strip()
+        )
+        keys = refs | strong
+        if len(keys) == 1 and strong:
+            key = next(iter(strong))
+            why = "SR " + key if key.isdigit() else key.upper()
+        else:
+            key = "single:" + row["id"]
+            why = (
+                "Multiple references · review separately"
+                if len(keys) > 1
+                else "No clear case or defect · review individually"
+            )
+        item = groups.setdefault(
+            key,
+            {
+                "title": row["title"],
+                "ids": [],
+                "reason": why,
+                "matches": set(),
+                "channels": set(),
+            },
+        )
+        item["ids"].append(row["id"])
+        if row.get("channel"):
+            item["channels"].add(row["channel"])
+        for k in keys | {"title:" + row["title"].strip().casefold()}:
+            item["matches"].update(index.get(k, ()))
+    return [
+        dict(g, matches=sorted(g["matches"]), channels=sorted(g["channels"]))
+        for g in groups.values()
+    ]
 
 
 class PlanReview:
@@ -124,6 +346,7 @@ class PlanReview:
             kit.baseline_path(run, account),
         )
         self.source = source_digest(self.paths)
+        self.sequence = self.sequence_digest()
         self.check = kit.load_json(self.paths[1])
         self.base = kit.load_json(self.paths[2])
         require(
@@ -137,14 +360,23 @@ class PlanReview:
             "No eligible interactions or incomplete baseline. Review this run manually.",
         )
         self.approved = None
+        self.used = set()
+        self.prior = []
+
+    def groups(self):
+        return proposals(self.remaining(), [*self.base["plans"], *self.prior])
+
+    def remaining(self):
+        return [row for row in self.check["touches"] if row["id"] not in self.used]
 
     def model(self):
         return {
             "window": self.check["window"],
-            "touches": self.check["touches"],
+            "touches": self.remaining(),
             "cases": self.check["cases"],
             "candidates": self.check["candidates"],
             "warnings": self.check["warnings"],
+            "excluded_issues": self.check.get("excluded_issues", []),
             "products": self.base["owned_products"],
             "templates": self.base["templates"],
             "types": kit.PLAN_ACTION_TYPES,
@@ -168,15 +400,27 @@ class PlanReview:
         owner = field(form.get("owner"))
         cited = form.get("include")
         touches = {t["id"] for t in self.check["touches"]}
+        available = touches - self.used
         if (
             not isinstance(cited, list)
             or not cited
-            or not all(isinstance(i, str) and i in touches for i in cited)
+            or not all(isinstance(i, str) and i in available for i in cited)
             or len(set(cited)) != len(cited)
         ):
             raise ReviewError("Select at least one interaction from this window.")
-        omitted = touches - set(cited)
+        selected = set(cited)
+        if any(
+            g["matches"] and selected.intersection(g["ids"])
+            for g in self.groups()
+        ):
+            raise ReviewError(
+                "Possible existing plan. Review an update before creating."
+            )
+        omitted = available - selected
         skipped = {k: field(form.get("exclusion")) for k in sorted(omitted)}
+        skipped.update(
+            {k: "Checked in a previous plan" for k in sorted(self.used)}
+        )
         reasons = form.get("barrier_basis")
         if not isinstance(reasons, list) or len(reasons) != len(
             self.check["candidates"]
@@ -260,7 +504,11 @@ class PlanReview:
             parsed = expected_plan(
                 {"text": text, "kind": "plan", "account": self.account}
             )
-            guard(parsed, self.base)
+            source = " ".join(
+                str(row.get(key, "")) for row in self.check["touches"] if row["id"] in cited
+                for key in ("title", "summary", "source_ref", "next_step")
+            )
+            guard({**parsed, "source_context": source}, self.base)
         except Stop as exc:
             raise ReviewError(str(exc)) from exc
         if parsed["items"] != items or any(
@@ -292,10 +540,10 @@ class PlanReview:
         ]
         for row in self.check["touches"]:
             reason = omitted.get(row["id"])
-            label = "Set aside" if reason else "Included"
-            lines.append(f"{label} · {row['date']} · {row['title']}")
-        if omitted:
-            lines.append("Reason for setting aside · " + next(iter(omitted.values())))
+            label = "Previously checked" if row["id"] in self.used else "Set aside" if reason else "Included"
+            lines.append(f"{label} · {row['date']} · {row['title']} · {row.get('source_ref','')}")
+        for reason in sorted(set(omitted.values())):
+            lines.append("Reason for setting aside · " + reason)
         for candidate, decision in zip(
             self.check["candidates"], self.approved["barriers"], strict=True
         ):
@@ -304,6 +552,11 @@ class PlanReview:
             )
         lines.extend(["", "Review SHA-256 · " + self.seal])
         return "\n".join(lines)
+
+    def sequence_digest(self):
+        path = self.run / "prior-plans.json"
+        require(not path.is_symlink(), "Invalid sequence history.")
+        return digest(kit.load_json(path) if path.exists() else [])
 
     def fingerprint(self):
         return digest(
@@ -314,6 +567,7 @@ class PlanReview:
                 self.ws,
                 self.we,
                 self.source,
+                *([self.sequence] if self.sequence is not None else []),
                 self.approved,
                 self.text,
             ]
@@ -321,7 +575,7 @@ class PlanReview:
 
     def assert_fresh(self):
         require(
-            self.source == source_digest(self.paths),
+            self.source == source_digest(self.paths) and self.sequence == self.sequence_digest(),
             "Evidence or baseline changed. Start a fresh review.",
         )
         require(
@@ -347,6 +601,7 @@ class PlanReview:
             {
                 "digest": self.seal,
                 "source": self.source,
+                "sequence": self.sequence,
                 "approved": self.approved,
                 "window": [self.ws, self.we],
             },

@@ -1,0 +1,1161 @@
+"""A fictional manager book, never a live source."""
+
+import base64
+import json
+import os
+import threading
+from datetime import date, timedelta
+from io import BytesIO
+
+import pytest
+
+from csconsole_myagent.manager_review import manager_payload, snapshot
+
+TODAY = date(2026, 12, 15)
+
+
+@pytest.fixture
+def book():
+    routine = {
+        "account_name": "Example North",
+        "plans": [],
+        "barriers": [],
+        "plans_truncated": False,
+        "barriers_truncated": False,
+        "pulse": {"pulse": "Green", "created_iso": "2026-08-01"},
+    }
+    plan = {
+        "plan_name": "=2+2",
+        "record_id": "Plan-P",
+        "owner": "Alex",
+        "next_action": "Test access",
+        "due_iso": "2026-12-14",
+        "status": "Open",
+    }
+    case = {
+        "sr_number": "700000101",
+        "opened": "2026-11-30",
+        "severity": "S1",
+        "status": "Reopened",
+        "title": "Sign in",
+        "csc_ids": ["CSCxx12345"],
+    }
+    active = {
+        "account_name": "Example South",
+        "plans": [plan, dict(plan), {"status": "Closed - Cancelled"}],
+        "barriers": [
+            {
+                "title": "Access",
+                "severity": "High",
+                "comments": "150 users affected",
+                "record_id": "Block-B",
+            },
+            {"status": "Resolved"},
+        ],
+        "plans_truncated": False,
+        "barriers_truncated": False,
+        "pulse": {"pulse": "Yellow", "created_iso": "2026-12-01"},
+        "csone": {
+            "as_of": "2026-12-10",
+            "total_90d": 2,
+            "recent_cases": [
+                case,
+                dict(case),
+                dict(case, sr_number="700000102", status="Closed"),
+            ],
+        },
+    }
+    return [routine, active]
+
+
+def report(book, previous=None, day=TODAY):
+    return snapshot(book, "__all__", "owner", previous, day)
+
+
+def test_rank_scope_age_duplicates_and_coverage(book):
+    r = report(book)
+    assert r["decisions"][0][0] == "Example South" and "S1" in r["decisions"][0][1]
+    assert [v for _, v in r["metrics"]] == ["1"] * 4
+    assert "10d open" in str(r) and "15d open" not in str(r)
+    assert "Shared defect" in str(r) and "TAC date unavailable" in str(r)
+    assert "Example South" not in str(
+        snapshot(book, "Example North", "owner", today=TODAY)
+    )
+    assert report(book[::-1])["id"] == r["id"]
+    book[0].update(plans_truncated=True, barriers=None, pulse=None)
+    assert all(
+        "observed" in value or value == "Unknown"
+        for _, value in report(book)["metrics"]
+    )
+    book[1]["csone"]["closed_only"] = True
+    with pytest.raises(ValueError):
+        report(book)
+    book[1]["csone"]["recent_cases"] = []
+    assert "closed cases only" in str(report(book))
+
+
+@pytest.mark.parametrize(
+    "fault", ["account", "owner", "duplicate", "status", "sr", "id"]
+)
+def test_reject_conflicts(book, fault):
+    if fault == "account":
+        book[1]["csone"]["recent_cases"][0]["customer_raw"] = "Example North"
+    if fault == "owner":
+        book[1]["pulse"]["account_name"] = "Elsewhere"
+    if fault == "duplicate":
+        book.append(dict(book[1]))
+    if fault == "status":
+        book[1]["plans"][1]["status"] = "Closed"
+    if fault == "sr":
+        book[0]["csone"] = book[1]["csone"]
+    if fault == "id":
+        book[0]["account_id"] = book[1]["account_id"] = "same"
+    with pytest.raises(ValueError):
+        report(book)
+
+
+def test_weekly_comparison(book):
+    baseline = report(book, day=TODAY - timedelta(days=7))["baseline"]
+    assert "Example" not in str(baseline) and "Block-B" not in str(baseline)
+    book[1]["pulse"]["pulse"] = "Red"
+    r = report(book, baseline)
+    assert "Yellow → Red" in str(r) and "1 barrier in both" in str(r)
+    assert "+1 vs prior" in r["metrics"][1][1]
+    book[0]["plans_truncated"] = True
+    assert "prior" not in report(book, baseline)["metrics"][1][1]
+    for scope, person, day in [
+        ("__all__", "other", TODAY),
+        ("__all__", "owner", TODAY - timedelta(days=1)),
+        ("Example North", "owner", TODAY),
+    ]:
+        with pytest.raises(ValueError):
+            snapshot(book, scope, person, baseline, day)
+    with pytest.raises(ValueError):
+        report(book[:1], baseline)
+    with pytest.raises(ValueError):
+        report([book[0], dict(book[1], owner_id="reassigned")], baseline)
+    with pytest.raises(ValueError):
+        report([book[0], dict(book[1], account_id="rekeyed")], baseline)
+    baseline["accounts"].clear()
+    with pytest.raises(ValueError):
+        report(book, baseline)
+
+
+def request_body(book):
+    return {
+        "accounts": book,
+        "scope": "__all__",
+        "sample": True,
+        "audience": "manager_internal",
+    }
+
+
+def test_no_mixed_audience_or_stale_download(book):
+    body = request_body(book)
+    rid = manager_payload(body, "owner")["report"]["id"]
+    assert not manager_payload(dict(body, audience="customer_safe"), "owner")["ok"]
+    book[1]["plans"].clear()
+    assert not manager_payload(dict(body, fmt="xlsx", id=rid), "owner")["ok"]
+    from csconsole_myagent.executive_brief import build_executive_brief
+
+    brief = build_executive_brief(accounts=book)
+    assert brief["ok"] and "checksum" not in json.dumps(brief)
+
+
+def inspect_file(fmt, raw, report):
+    stream = BytesIO(raw)
+    if fmt == "xlsx":
+        book = pytest.importorskip("openpyxl").load_workbook(stream)
+        assert not any(c.data_type == "f" for s in book for row in s for c in row)
+        values = [str(c.value) for s in book for row in s for c in row]
+        assert [
+            list(r)
+            for r in book["Review"].iter_rows(min_row=3, max_row=6, values_only=True)
+        ] == report["metrics"]
+    elif fmt == "docx":
+        doc = pytest.importorskip("docx").Document(stream)
+        values = [p.text for p in [*doc.paragraphs, *doc.sections[0].header.paragraphs]]
+        assert [[c.text for c in r.cells] for r in doc.tables[0].rows] == report[
+            "metrics"
+        ]
+    else:
+        deck = pytest.importorskip("pptx").Presentation(stream)
+        values = [shape.text for slide in deck.slides for shape in slide.shapes]
+        assert [shape.text for shape in deck.slides[0].shapes][4:12] == [
+            v for row in report["metrics"] for v in row
+        ]
+    assert report["id"] in str(values)
+    return " ".join(values)
+
+
+@pytest.mark.parametrize("fmt", ["docx", "xlsx", "pptx"])
+def test_native_internal_files(book, fmt):
+    pytest.importorskip({"docx": "docx", "pptx": "pptx", "xlsx": "openpyxl"}[fmt])
+    body = request_body(book)
+    r = manager_payload(body, "owner")["report"]
+    file = manager_payload(dict(body, id=r["id"], fmt=fmt), "owner")
+    data = inspect_file(fmt, base64.b64decode(file["file"]), r)
+    for key in (
+        "Alex",
+        "Example North",
+        "=2+2",
+        "700000101",
+        "150 users affected",
+        "Block-B",
+        "10d open",
+    ):
+        assert key in data
+
+
+def revised_commitment(book, today, reverse, operator="owner"):
+    """Identical titles and actions, different owners. Reorder across weeks."""
+    account = book[1]
+    first = dict(account["plans"][0], plan_name="Verify access", due_iso="2026-12-12")
+    changed = dict(first, record_id="Plan-Q", owner="Riley", due_iso="2026-12-14")
+    account.update(plans=[first, changed], barriers_truncated=True)
+    account["pulse"]["stale"] = True
+    if reverse:
+        account["plans"].reverse()
+    prior = snapshot(book, "__all__", operator, today=today - timedelta(days=7))[
+        "baseline"
+    ]
+    account["plans"].reverse()
+    changed["due_iso"] = "2026-12-21"
+    account.update(
+        barriers_truncated=False, pulse={"pulse": "Green", "created_iso": str(today)}
+    )
+    return prior
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_revised_commitment_survives_reorder_and_unrelated_gaps(book, reverse):
+    prior = revised_commitment(book, TODAY, reverse)
+    rows = report(book, prior)["rows"]
+    assert [row for row in rows if row[1] == "Due date changed"] == [
+        [
+            "Example South",
+            "Due date changed",
+            "Verify access",
+            "Unconfirmed (plan contact: Riley)",
+            "Next action 2026-12-14 → 2026-12-21",
+            "Plan-Q",
+        ]
+    ]
+    gaps = [row[2] for row in rows if row[:2] == ["Example South", "Comparison gaps"]]
+    assert len(gaps) == 1
+    assert "Open barriers incomplete (prior week)" in gaps[0]
+    assert "Pulse rating comparison withheld (stale)" in gaps[0]
+    assert "Pulse Yellow → Green" not in str(rows)
+
+
+@pytest.mark.skipif(
+    os.getenv("CONSOLEIQ_TEST_GUIDED") != "1", reason="Opt-in local Chromium"
+)
+def test_standalone_downloads(tmp_path, monkeypatch, book):
+    from playwright.sync_api import expect, sync_playwright
+
+    from csconsole_myagent import local_app
+
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(tmp_path))
+    monkeypatch.setattr(
+        local_app, "identity_status", lambda: {"email": "reviewer@example.invalid"}
+    )
+    prior = revised_commitment(
+        book, date.today(), reverse=False, operator="reviewer@example.invalid"
+    )
+    srv = local_app.create_app_server(port=0, idle_seconds=0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(
+                executable_path=os.getenv("CHROME_PATH"), chromium_sandbox=True
+            )
+            page = browser.new_page()
+            page.set_default_timeout(7000)
+            errors = []
+            page.on("pageerror", lambda error: errors.append(error))
+            page.goto(f"http://127.0.0.1:{srv.server_port}/?tab=brief")
+            page.wait_for_load_state("networkidle")
+            page.evaluate(
+                "rows=>{STATE.bookAccounts=rows;syncBriefScopeOptions();return loadExecutiveBrief()}",
+                book,
+            )
+            panel = page.locator("#manager-review")
+            panel.locator("summary").first.click()
+            panel.get_by_label("Optional prior week baseline").set_input_files(
+                {
+                    "name": "prior.json",
+                    "mimeType": "application/json",
+                    "buffer": json.dumps(prior).encode(),
+                }
+            )
+            panel.get_by_text("Build internal review").click()
+            expect(panel).to_contain_text("Next action 2026-12-14 → 2026-12-21")
+            expect(panel).to_contain_text("Coverage warnings")
+            panel.get_by_label("Question account").select_option(label="Example South")
+            manager = panel.locator(".manager-questions")
+            output = manager.locator(".qa-output")
+            question = manager.get_by_label("Ask this report")
+            requests = []
+            page.on("request", lambda request: requests.append(request.url))
+            manager.get_by_role("button", name="Shared defects").click()
+            expect(output).to_contain_text("CSCXX12345")
+            expect(output).to_contain_text("does not establish common cause")
+            jump = output.get_by_role("button", name="Show SR 700000102")
+            old = jump.element_handle()
+            panel.get_by_label("Question account").select_option(label="Example North")
+            old.evaluate("node=>node.click()")
+            expect(output).to_be_empty()
+            question.fill("CSCxx12345")
+            question.press("Enter")
+            expect(output).to_contain_text("No matching rows")
+            expect(output).not_to_contain_text("700000102")
+            panel.get_by_label("Question account").select_option(label="Example South")
+            question.fill("CSCxx12345")
+            question.press("Enter")
+            old.evaluate("node=>node.click()")
+            expect(jump).to_be_visible()
+            jump.press("Enter")
+            expect(question).to_be_focused()
+            expect(output).to_contain_text("Recorded TAC case · SR 700000102")
+            expect(output).to_contain_text("Closed")
+            expect(output).not_to_contain_text("700000101")
+            output.locator(".manager-citation").filter(
+                has_text="SR 700000102"
+            ).get_by_role("button", name="View evidence").click()
+            expect(panel.locator(".manager-entry:focus")).to_contain_text(
+                "SR 700000102"
+            )
+            assert not requests
+            panel.get_by_text("What changed?", exact=True).click()
+            answer = panel.locator(".manager-questions .qa-output")
+            expect(answer).to_contain_text("Open barriers incomplete (prior week)")
+            expect(answer).to_contain_text("Pulse rating comparison withheld (stale)")
+            expect(answer).not_to_contain_text("Pulse Yellow → Green")
+            citation = answer.locator(".manager-citation").filter(
+                has_text="Due date changed · Verify access"
+            )
+            expect(citation).to_have_count(1)
+            expect(citation).to_contain_text("Next action 2026-12-14 → 2026-12-21")
+            expect(citation).to_contain_text("Riley")
+            expect(citation).to_contain_text("Plan-Q")
+            citation.get_by_role("button", name="View evidence").click()
+            focused = panel.locator(".manager-account[open] .manager-entry:focus")
+            expect(focused).to_contain_text("Due date changed · Verify access")
+            expect(focused).to_contain_text("Next action 2026-12-14 → 2026-12-21")
+            expect(focused).to_contain_text("Riley")
+            expect(focused).to_contain_text("Plan-Q")
+            expect(focused).not_to_contain_text("Plan-P")
+            for fmt, title in [
+                ("docx", "Word"),
+                ("xlsx", "Excel"),
+                ("pptx", "PowerPoint"),
+                ("json", "Save baseline for next week"),
+            ]:
+                with page.expect_download() as event:
+                    panel.get_by_role("button", name=title, exact=True).click()
+                download = event.value
+                assert download.suggested_filename.endswith("." + fmt)
+                assert (
+                    download.suggested_filename.split("-")[-1].split(".")[0]
+                    in panel.inner_text()
+                )
+            panel.locator(".manager-account summary").first.click()
+            page.set_viewport_size({"width": 390, "height": 830})
+            assert panel.evaluate("el=>el.scrollWidth<=el.clientWidth+1")
+            panel.get_by_text("Choose accounts from this book").click()
+            panel.get_by_label("Example South").uncheck()
+            expect(panel.locator(".manager-entry")).to_have_count(0)
+            panel.get_by_text("Build internal review").click()
+            expect(panel.locator(".manager-account")).to_have_count(1)
+            expect(panel.locator(".manager-account")).not_to_contain_text(
+                "Example South"
+            )
+            page.evaluate("STATE.bookAccounts=[...STATE.bookAccounts]")
+            panel.get_by_role("button", name="Save baseline for next week").click()
+            expect(panel).to_contain_text("Account book changed")
+            page.select_option("#brief-scope", label="Example North")
+            expect(panel).not_to_contain_text("Example South")
+            assert not errors
+            browser.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_only_complete_metrics_count_toward_comparison(book):
+    for a in book:
+        a.update(plans_truncated=True, barriers_truncated=True, pulse=None)
+    baseline = report(book, day=TODAY - timedelta(days=7))["baseline"]
+    r = report(book, baseline)
+    assert "No comparable metrics" in r["comparison"]
+    assert "0 of" not in r["comparison"]
+    assert sum(row[1] == "Comparison gaps" for row in r["rows"]) == 2
+    assert all(row[1] != "Weekly change" for row in r["rows"])
+    assert all("prior" not in value for _, value in r["metrics"])
+
+
+def test_partial_coverage_and_stale_rating_do_not_hide_reliable_change(book):
+    book[0].update(plans_truncated=True, barriers_truncated=True, pulse=None)
+    book[1].update(barriers_truncated=True)
+    book[1]["pulse"]["stale"] = True
+    baseline = report(book, day=TODAY - timedelta(days=7))["baseline"]
+    book[0].update(plans_truncated=False)
+    book[1].update(barriers_truncated=False)
+    book[1]["pulse"] = {"pulse": "Green", "created_iso": str(TODAY)}
+    r = report(book, baseline)
+    assert "1 of 1 comparable" in r["comparison"]
+    assert "comparison gaps: 2" in r["comparison"]
+    assert "Open barriers incomplete (prior week)" in str(r["rows"])
+    assert "Overdue actions 0 → 1" in str(r["rows"])
+    assert "Pulse Yellow → Green" not in str(r["rows"])
+    assert "barrier in both" not in str(r["rows"])
+    assert "comparison withheld (stale)" in str(r["rows"])
+    assert r == report(list(reversed(book)), baseline)
+
+
+def test_current_stale_rating_and_invalid_checkpoint(book):
+    from csconsole_myagent.manager_review import digest
+
+    baseline = report(book, day=TODAY - timedelta(days=7))["baseline"]
+    book[1]["pulse"].update(stale=True, pulse="Red")
+    assert "Yellow → Red" not in str(report(book, baseline))
+    prior = next(a for a in baseline["accounts"].values() if a["blockers"])
+    prior["counts"][2] = None
+    baseline.pop("checksum")
+    baseline["checksum"] = digest(baseline)
+    with pytest.raises(ValueError):
+        report(book, baseline)
+
+
+@pytest.mark.parametrize("fmt", ["xlsx", "docx", "pptx"])
+def test_coverage_visible_in_native_comparisons(book, fmt):
+    from csconsole_myagent.manager_files import render
+
+    baseline = report(book, day=TODAY - timedelta(days=7))["baseline"]
+    book[1]["plans_truncated"] = True
+    r = report(book, baseline)
+    pytest.importorskip({"docx": "docx", "pptx": "pptx", "xlsx": "openpyxl"}[fmt])
+    data = inspect_file(fmt, render(r, fmt), r)
+    assert "comparison gaps" in data.lower()
+    assert "Open plans incomplete (this week)" in data
+
+
+def test_stale_only_and_similar_names_do_not_create_trends(book):
+    north = book[0]
+    north.update(account_id="sample-1", plans_truncated=True, barriers_truncated=True)
+    other = dict(north, account_name="Example North East", account_id="sample-2")
+    baseline = report([north, other], day=TODAY - timedelta(days=7))["baseline"]
+    other["pulse"] = {"pulse": "Red", "created_iso": str(TODAY)}
+    r = report([other, north], baseline)
+    assert "No comparable metrics" in r["comparison"]
+    assert all(row[1] != "Weekly change" for row in r["rows"])
+    assert r["metrics"][3][1] == "1 (-1 vs prior)"
+    assert "Example North East" not in str(
+        snapshot([north, other], "Example North", "owner", today=TODAY)
+    )
+
+
+def earlier(book):
+    return report(book, day=TODAY - timedelta(days=7))["baseline"]
+
+
+def test_plan_observations_are_not_inferred_outcomes(book):
+    a = book[1]
+    p = a["plans"][0]
+    a["plans"] = [dict(p, record_id=str(i), plan_name=f"Trial {i}") for i in range(7)]
+    prior = earlier(book)
+    for private in ("Trial", "Test access", "Alex", "Example South"):
+        assert private not in str(prior)
+    plans = a["plans"]
+    plans[0]["due_iso"] = "2026-12-24"
+    plans[1]["status"] = "Closed - Completed"
+    plans[2]["status"] = "Closed - Cancelled"
+    plans[3].update(next_action="Different work", due_iso="2026-12-16")
+    plans[4].update(record_id="replacement")
+    plans[5]["due_iso"] = ""
+    r = report(book, prior)
+    by_title = {
+        row[2]: row
+        for row in r["rows"]
+        if row[1] not in ("Plan", "Overdue", "Due today", "Next 7 days")
+    }
+    assert by_title["Trial 0"][1:] == [
+        "Due date changed",
+        "Trial 0",
+        "Unconfirmed (plan contact: Alex)",
+        "Next action 2026-12-14 → 2026-12-24",
+        "0",
+    ]
+    assert by_title["Trial 1"][1:5:3] == ["Reported outcome", "Completed"]
+    assert by_title["Trial 2"][1:5:3] == ["Reported outcome", "Cancelled"]
+    assert by_title["Trial 3"][1] == "Action changed"
+    assert by_title["Trial 4"][1] == "Newly visible"
+    assert "no longer visible (1). Outcome unknown" in str(r["rows"])
+    assert by_title["Trial 5"][1] == "Date coverage"
+    assert by_title["Trial 6"][1] == "Became overdue"
+    assert "S1" in r["decisions"][0][1]
+    assert report(book, prior) == r
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "prior_partial",
+        "current_partial",
+        "new_title",
+        "legacy",
+        "no_id",
+        "item",
+        "rename",
+    ],
+)
+def test_unsafe_date_join_is_withheld(book, fault):
+    from csconsole_myagent.manager_review import digest
+
+    a = book[1]
+    a["plans"] = a["plans"][:1]
+    p = a["plans"][0]
+    if fault == "prior_partial":
+        a["plans_truncated"] = True
+    if fault == "no_id":
+        p.pop("record_id")
+    prior = earlier(book)
+    a["plans_truncated"] = fault == "current_partial"
+    p["due_iso"] = "2026-12-19"
+    if fault == "legacy":
+        for entry in prior["accounts"].values():
+            del entry["dates"]
+        prior.pop("checksum")
+        prior["checksum"] = digest(prior)
+    if fault == "new_title":
+        p["plan_name"] = "Unrelated"
+    if fault == "item":
+        p["action_item_id"] = "replacement"
+    if fault == "rename":
+        a["account_name"] = "Renamed customer"
+        with pytest.raises(ValueError):
+            report(book, prior)
+        return
+    r = report(book, prior)
+    assert not any(
+        row[1]
+        in ("Due date changed", "Became overdue", "Reported outcome", "Newly visible")
+        for row in r["rows"]
+    )
+    assert ("Action changed" if fault == "item" else "Comparison gaps") in str(
+        r["rows"]
+    )
+
+
+@pytest.mark.parametrize("fmt", ["xlsx", "docx", "pptx"])
+def test_date_change_export_and_stored_url(book, fmt):
+    from csconsole_myagent.formats import StoredAccount, StoredPlan
+    from csconsole_myagent.local_app import _stored_account_dict
+    from csconsole_myagent.manager_files import render
+
+    pytest.importorskip({"docx": "docx", "pptx": "pptx", "xlsx": "openpyxl"}[fmt])
+    name = book[0]["account_name"]
+    plan = StoredPlan(
+        name,
+        plan_name="Sandbox milestone",
+        status="Open",
+        next_action="Confirm adoption",
+        record_id="A" * 18,
+        next_action_due="2026-12-16",
+    )
+    account = _stored_account_dict(StoredAccount(name, plans=[plan]))
+    prior = earlier([account])
+    assert "AAAAA" not in str(prior)
+    assert report([account])["deadlines"][0][3] == "Unconfirmed"
+    account["plans"][0]["due_iso"] = "2026-12-20"
+    r = report([account], prior)
+    assert "revised date" in r["decisions"][0][1]
+    data = inspect_file(fmt, render(r, fmt), r)
+    assert "due date changed" in data.lower()
+    assert "2026-12-16 → 2026-12-20" in data
+
+
+def test_invalid_date_checkpoint_rejected(book):
+    from csconsole_myagent.manager_review import digest
+
+    prior = earlier(book)
+    dates = next(a["dates"] for a in prior["accounts"].values() if a["dates"])
+    next(iter(dates.values()))[2] = "2026-02-31"
+    prior.pop("checksum")
+    prior["checksum"] = digest(prior)
+    with pytest.raises(ValueError):
+        report(book, prior)
+
+
+def test_oversized_checkpoints_never_save_partial_plan_lists(book, monkeypatch):
+    from csconsole_myagent import manager_review
+
+    full = earlier(book)
+    size = len(json.dumps(full, separators=(",", ":")))
+    monkeypatch.setattr(manager_review, "BASELINE_LIMIT", size - 1)
+    compact = earlier(book)
+    assert len(json.dumps(compact, separators=(",", ":"))) < size
+    assert all(a["dates"] is None for a in compact["accounts"].values())
+    assert "Individual plan history omitted" in report(book, compact)["note"]
+    monkeypatch.setattr(manager_review, "BASELINE_LIMIT", 100)
+    r = report(book)
+    assert r["baseline"] is None
+    assert "Select fewer accounts" in r["note"]
+
+
+@pytest.mark.skipif(os.getenv("CONSOLEIQ_TEST_GUIDED") != "1", reason="Opt-in Chromium")
+def test_questions_use_only_current_visible_evidence(book, tmp_path, monkeypatch):
+    from playwright.sync_api import expect, sync_playwright
+
+    from csconsole_myagent import local_app
+
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(tmp_path))
+    monkeypatch.setattr(
+        local_app, "identity_status", lambda: {"email": "reviewer@example.invalid"}
+    )
+    book[1]["account_name"] = "Example North East"
+    book[0]["pulse"]["created_iso"] = "2099-01-01"
+    book[0].update(plans_truncated=True, account_id="north-1")
+    book[1].update(account_id="east-1")
+    book[1]["csone"]["as_of"] = str(date.today() - timedelta(days=8))
+    book[1]["pulse"]["created_iso"] = "2026-12-01/02"
+    book[0]["plans"] = [
+        {
+            "plan_name": "Confirm pilot",
+            "next_action": "Review scope",
+            "due_iso": str(date.today()),
+            "record_id": "Window-1",
+            "status": "Open",
+        }
+    ]
+    for plan in book[1]["plans"][:2]:
+        plan.update(next_action_owner_name="Sam", due_iso=str(date.today() - timedelta(days=1)))
+    book[1]["barriers"][0]["comments"] = "150 users affected <script>unsafe()</script>"
+    for case in book[1]["csone"]["recent_cases"]:
+        case["csc_ids"] = [f"CSCxx{n:05}" for n in range(1, 9)]
+    book[1]["barriers_truncated"] = True
+    book[1]["barriers"].extend(
+        {
+            "title": "Access",
+            "severity": "High",
+            "comments": f"Evidence {i}",
+            "record_id": f"Block-{i:02}",
+        }
+        for i in range(2, 14)
+    )
+    srv = local_app.create_app_server(port=0, idle_seconds=0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(
+                executable_path=os.getenv("CHROME_PATH"), chromium_sandbox=True
+            )
+            page = browser.new_page(viewport={"width": 390, "height": 840})
+            page.set_default_timeout(5000)
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(
+                f"http://127.0.0.1:{srv.server_port}/?tab=brief",
+                wait_until="networkidle",
+            )
+            page.evaluate(
+                "rows=>{STATE.bookAccounts=rows;syncBriefScopeOptions();return loadExecutiveBrief()}",
+                book,
+            )
+            panel = page.locator("#manager-review")
+            panel.locator("summary").first.click()
+            build = panel.get_by_role("button", name="Build internal review")
+            build.click()
+            card = panel.locator(".manager-questions")
+            picker = card.get_by_label("Question account")
+            question = card.get_by_label("Ask this report")
+            answer = card.locator(".qa-output")
+            expect(picker).to_be_visible()
+            requests = []
+            page.on("request", lambda req: requests.append(req.url))
+            picker.select_option(label="Example North")
+            card.get_by_text("Customer pulse", exact=True).click()
+            expect(answer).to_contain_text(f"Report day · {date.today()}")
+            expect(answer).to_contain_text("Unverified · date after report day")
+            expect(answer).to_contain_text("Pulse date · 2099-01-01")
+            expect(answer).not_to_contain_text("East")
+            panel.locator(".manager-deadlines summary").click()
+            expect(panel.locator(".manager-deadline")).to_contain_text("Review scope")
+            card.get_by_text("What’s due soon?", exact=True).click()
+            expect(answer).to_contain_text("plans incomplete")
+            expect(answer).to_contain_text("Review scope")
+            answer.get_by_text("View evidence", exact=True).first.click()
+            expect(page.locator(".manager-entry:focus")).to_contain_text("Window-1")
+            picker.select_option(label="Example North East")
+            card.get_by_text("What’s due soon?", exact=True).click()
+            expect(answer).not_to_contain_text("Review scope")
+            picker.select_option(label="Example North")
+            question.fill("Any overdue tasks?")
+            question.press("Enter")
+            expect(answer).to_contain_text("plans incomplete")
+            expect(answer).to_contain_text("No matching rows")
+            expect(answer).not_to_contain_text("East")
+            expect(answer).not_to_contain_text("Test access")
+            card.get_by_text("What changed?", exact=True).click()
+            expect(answer).to_contain_text("Load a baseline")
+            picker.select_option(label="Example North East")
+            expect(answer).to_be_empty()
+            question.fill("Any overdue tasks?")
+            question.press("Enter")
+            expect(answer).to_contain_text("Sam (plan contact: Alex)")
+            answer.get_by_text("View evidence", exact=True).first.click()
+            expect(page.locator(".manager-entry:focus")).to_contain_text("Sam (plan contact: Alex)")
+            # The same SR appears on both shared defect rows on the last page.
+            card.get_by_text("Customer pulse", exact=True).click()
+            expect(answer).to_contain_text("Unverified · date unavailable")
+            card.get_by_text("Shared defects", exact=True).click()
+            answer.get_by_role("button", name="Next findings").press("Enter")
+            expect(answer).to_contain_text("7–8 of 8")
+            expect(answer.locator(".manager-citation").first).to_contain_text(
+                "Historical only"
+            )
+            expect(answer.locator(".manager-citation").first).to_contain_text(
+                "TAC snapshot " + book[1]["csone"]["as_of"]
+            )
+            repeated = answer.get_by_role("button", name="Show SR 700000102")
+            expect(repeated).to_have_count(2)
+            obsolete_jump = repeated.first.element_handle()
+            repeated.last.press("Enter")
+            restore = answer.get_by_role("button", name="Back to findings")
+            expect(restore).to_be_visible()
+            expect(answer).to_contain_text("Recorded TAC case")
+            expect(answer.locator(".manager-citation").first).to_contain_text(
+                "Historical only"
+            )
+            expect(answer).not_to_contain_text("CSCXX00007")
+            old_restore = restore.element_handle()
+            restore.press("Enter")
+            expect(repeated.last).to_be_focused()
+            expect(answer).to_contain_text("7–8 of 8")
+            expect(answer).to_contain_text("Coverage")
+            expect(answer.locator("article")).to_have_count(1)
+            obsolete_jump.evaluate("node=>node.click()")
+            expect(repeated).to_have_count(2)
+            repeated.first.press("Enter")
+            old_restore.evaluate("node=>node.click()")
+            expect(restore).to_be_visible()
+            expect(answer).not_to_contain_text("CSCXX00008")
+            stale_restore = restore.element_handle()
+            picker.select_option(label="Example North")
+            card.get_by_text("Customer pulse", exact=True).click()
+            stale_restore.evaluate("node=>node.click()")
+            expect(answer).to_contain_text("Green")
+            expect(answer).not_to_contain_text("700000102")
+            picker.select_option(label="Example North East")
+            question.fill("700000102")
+            question.press("Enter")
+            expect(restore).to_have_count(0)
+            question.fill("CSCxx00008")
+            question.press("Enter")
+            repeated.first.press("Enter")
+            restore.press("Enter")
+            expect(answer).to_contain_text("CSCxx00008")
+            expect(answer).not_to_contain_text("CSCXX00007")
+            repeated.first.press("Enter")
+            old = restore.element_handle()
+            question.fill("Draft")
+            old.evaluate("node=>node.click()")
+            expect(answer).to_be_empty()
+            expect(question).to_have_value("Draft")
+            draft = "Show barriers".ljust(120) + " for Example North"
+            question.fill(draft)
+            question.press("Enter")
+            card.get_by_role("button", name="Ask report", exact=True).click()
+            expect(card).to_contain_text("Shorten the question to 120")
+            expect(question).to_have_value(draft)
+            expect(answer).to_be_empty()
+            question.fill("show barriers for Example North")
+            question.press("Enter")
+            expect(answer.locator("button")).to_have_count(0)
+            card.get_by_text("What blocks adoption?", exact=True).click()
+            expect(answer).to_contain_text("150 users affected")
+            forward = answer.get_by_role("button", name="Next findings")
+            back = answer.get_by_role("button", name="Previous findings")
+            expect(back).to_have_count(0)
+            obsolete = forward.element_handle()
+            forward.press("Enter")
+            expect(answer.locator("article")).to_be_focused()
+            expect(answer).to_contain_text("7–12 of 13")
+            obsolete.evaluate("node=>node.click()")
+            expect(answer).to_contain_text("7–12 of 13")
+            expect(answer).not_to_contain_text("Block-B")
+            answer.get_by_text("View evidence", exact=True).first.press("Enter")
+            expect(page.locator(".manager-entry:focus")).to_contain_text("Block-07")
+            forward.press("Enter")
+            expect(forward).to_have_count(0)
+            expect(answer).to_contain_text("13 of 13")
+            expect(answer).to_contain_text("Block-13")
+            expect(answer).to_contain_text("Coverage")
+            back.press("Enter")
+            expect(answer).to_contain_text("7–12 of 13")
+            detached = forward.element_handle()
+            picker.select_option(label="Example North")
+            card.get_by_text("Customer pulse", exact=True).click()
+            detached.evaluate("node=>node.click()")
+            expect(answer).to_contain_text("Green")
+            expect(answer).not_to_contain_text("Block-13")
+            picker.select_option(label="Example North East")
+            card.get_by_text("What blocks adoption?", exact=True).click()
+            expect(answer).not_to_contain_text("700000101")
+            expect(answer.locator("script")).to_have_count(0)
+            assert panel.evaluate("n=>n.scrollWidth<=n.clientWidth+1")
+            answer.get_by_text("View evidence", exact=True).first.click()
+            expect(page.locator(".manager-entry:focus")).to_contain_text("Block-B")
+            assert requests == []
+            panel.locator(".manager-entry:focus").evaluate("node=>node.hidden=true")
+            forward.click()
+            expect(answer).to_contain_text("Evidence changed")
+            card.get_by_text("What blocks adoption?", exact=True).click()
+            expect(answer).to_contain_text("Evidence changed")
+            expect(answer).not_to_contain_text("150 users")
+            build.click()
+            expect(answer).to_be_empty()
+            card.get_by_text("TAC cases", exact=True).click()
+            expect(answer).to_contain_text("700000101")
+            forward.click()
+            expect(answer).to_contain_text("7–10 of 10")
+            repeated.last.click()
+            restore.press("Enter")
+            expect(answer).to_contain_text("7–10 of 10")
+            expect(repeated.last).to_be_focused()
+            repeated.first.click()
+            card.evaluate("node=>node.dataset.snapshot='outdated'")
+            restore.click()
+            expect(answer).to_contain_text("Evidence changed")
+            expect(answer).not_to_contain_text("700000102")
+            expect(answer).not_to_contain_text("CSCXX00008")
+            card.get_by_text("TAC cases", exact=True).click()
+            expect(answer).to_contain_text("Evidence changed")
+            panel.get_by_text("Reset comparison", exact=True).click()
+            expect(card).to_have_count(0)
+            panel.get_by_text("Choose accounts from this book").click()
+            panel.get_by_label("Example North East").uncheck()
+            build.click()
+            expect(picker.locator("option")).to_have_count(1)
+            expect(picker).to_have_value("Example North")
+            card.get_by_text("Customer pulse", exact=True).click()
+            expect(answer).to_contain_text("Green")
+            page.evaluate("()=>{STATE.bookAccounts[0].pulse.pulse='Red'}")
+            card.get_by_text("Customer pulse", exact=True).click()
+            expect(card).to_have_count(0)
+            expect(panel).to_contain_text("Account book changed")
+            assert not errors
+            browser.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def upcoming_book(book):
+    a = book[0]
+    plan = {
+        "plan_name": "Confirm pilot",
+        "next_action": "=Review scope",
+        "status": "Open",
+        "owner": "Alex",
+    }
+    a["plans"] = [
+        dict(plan, record_id=str(i), due_iso=str(TODAY + timedelta(days=i)))
+        for i in (8, 7, 0, -1)
+    ]
+    a["plans"][1]["next_action_owner_name"] = "Sam"
+    a["plans"][2]["due_iso"] += "T23:59:00-06:00"
+    return a
+
+
+def test_calendar_window_and_role_separation(book):
+    a = upcoming_book(book)
+    a["plans"].extend(
+        [
+            dict(a["plans"][1]),
+            dict(a["plans"][1], record_id="closed", status="Closed - Completed"),
+            dict(a["plans"][1], record_id="cancel", status="Closed - Cancelled"),
+        ]
+    )
+    r = report(book)
+    assert r["deadlines"] == [
+        [
+            "2026-12-15",
+            "Example North",
+            "=Review scope",
+            "Unconfirmed (plan contact: Alex)",
+            "Confirm pilot",
+            "0",
+        ],
+        [
+            "2026-12-22",
+            "Example North",
+            "=Review scope",
+            "Sam (plan contact: Alex)",
+            "Confirm pilot",
+            "7",
+        ],
+    ]
+    assert "1 due today" in r["window"] and "1 due in the next 7 days" in r["window"]
+    assert "S1" in r["decisions"][0][1]
+    assert "revised date" in r["decisions"][1][1]
+    assert not snapshot(book, "Example South", "owner", today=TODAY)["deadlines"]
+    assert "Alex" not in str(r["baseline"])
+    a["plans"] = a["plans"][:3]
+    prior = earlier(book)
+    a["plans"][2]["due_iso"] = "2026-12-16"
+    changed = report(book, prior)
+    assert "Due date changed" in str(changed["rows"])
+    assert changed["deadlines"][0][0] == "2026-12-16"
+    assert "revised date" in changed["decisions"][1][1]
+
+
+def test_missing_actions_and_partial_dates(book):
+    a = upcoming_book(book)
+    a["plans"] = [
+        dict(a["plans"][1], next_action=""),
+        dict(a["plans"][2], due_iso="unknown"),
+    ]
+    r = report([a])
+    assert not r["deadlines"] and "Incomplete" in r["window"]
+    assert r["metrics"][1][1] == "Unknown"
+    a.update(
+        plans_truncated=True, plans=[dict(a["plans"][1], due_iso=str(TODAY), owner="")]
+    )
+    r = report([a])
+    assert "Incomplete" in r["window"] and "1 due today" in r["window"]
+    assert r["deadlines"][0][3] == "Unconfirmed"
+    assert "Due 2026-12-15" in r["decisions"][0][1]
+
+
+@pytest.mark.parametrize("fmt", ["docx", "xlsx", "pptx"])
+def test_upcoming_export_parity(book, fmt):
+    from csconsole_myagent.manager_files import render
+
+    pytest.importorskip({"docx": "docx", "pptx": "pptx", "xlsx": "openpyxl"}[fmt])
+    a = upcoming_book(book)
+    a["plans"][-1]["next_action_owner_name"] = "Riley"
+    r = report(book)
+    data = " ".join(inspect_file(fmt, render(r, fmt), r).split())
+    assert r["window"] in data
+    assert (
+        "Sam (plan contact: Alex)" in data
+        and "Unconfirmed (plan contact: Alex)" in data
+    )
+    assert "=Review scope" in data
+    assert "Riley (plan contact: Alex)" in data
+
+
+def test_projected_action_owner_and_unknown_status(book):
+    from csconsole_myagent.context import project_plan
+
+    a = book[0]
+    projected = project_plan(
+        {
+            "PLAN_OWNER_NAME_FORMULA_C": "Casey",
+            "NEXT_ACTION_C": "Check receipt",
+            "NEXT_ACTION_DUE_DATE_C": str(TODAY),
+        },
+        a["account_name"],
+        "Taylor",
+    )
+    a["plans"] = [projected]
+    r = report([a])
+    assert r["deadlines"][0][3] == "Taylor (plan contact: Casey)"
+    assert "Incomplete" in r["window"] and "plan status unknown" in str(r["rows"])
+
+
+@pytest.mark.parametrize(
+    "pulse, finding, value",
+    [
+        (
+            {"pulse": "Green", "created": "2026-11-01"},
+            "Unverified · conflicting dates",
+            None,
+        ),
+        ({"pulse": "Green", "created_iso": ""}, "Unverified · date unavailable", None),
+        (
+            {"pulse": "Green", "created_iso": "invalid"},
+            "Unverified · date unavailable",
+            None,
+        ),
+        (
+            {"pulse": "Green", "created_iso": "2099-01-01"},
+            "Unverified · date after report day",
+            None,
+        ),
+        ({"pulse": "Green", "rating": "Red"}, "Unverified · conflicting ratings", None),
+        ({"tone": "green"}, "Unverified · rating unavailable", None),
+        ({"pulse": "mystery"}, "Unverified · unknown rating", None),
+        ({"pulse": "Healthy", "rating": "Green"}, "Green", "Green"),
+        (
+            {"pulse": "Green", "created_iso": str(TODAY - timedelta(days=90))},
+            "Green",
+            "Green",
+        ),
+        (
+            {"pulse": "Green", "created_iso": str(TODAY - timedelta(days=91))},
+            "Historical only · Green · stale",
+            "Green",
+        ),
+        ({"pulse": "Green", "stale": True}, "Historical only · Green · stale", "Green"),
+    ],
+)
+def test_pulse_evidence_boundaries(book, pulse, finding, value):
+    from csconsole_myagent.manager_review import summarize
+
+    book[1]["pulse"] = {
+        "created_iso": str(TODAY),
+        "comments": "Operator context",
+        **pulse,
+    }
+    (row,) = [r for r in report(book)["rows"] if r[:2] == ["Example South", "Pulse"]]
+    assert row[2].startswith(finding)
+    assert row[4] == "Operator context"
+    assert summarize(book[1], TODAY, {})["baseline"]["pulse"] == value
+
+
+@pytest.mark.parametrize("fmt", ["docx", "xlsx", "pptx"])
+def test_export_pulse_caveats(book, fmt):
+    from csconsole_myagent.manager_files import render
+
+    pytest.importorskip({"docx": "docx", "pptx": "pptx", "xlsx": "openpyxl"}[fmt])
+    book[1]["pulse"]["created_iso"] = "2099-01-01"
+    book[1]["plans"][0]["due_iso"] = "2026-12-14 approx"
+    book[1]["plans"][1] = dict(book[1]["plans"][0])
+    r = report(book)
+    data = " ".join(inspect_file(fmt, render(r, fmt), r).split())
+    assert "Due unknown" in data
+    assert "date after report day" in data and "Historical only" in data
+    assert "TAC snapshot 2026-12-10" in data and "Shared reference only" in data
+
+
+@pytest.mark.parametrize(
+    "day, warning, age",
+    [
+        ("2026-12-08", "", "8d open"),
+        ("2026-12-07", "Historical only", "7d open"),
+        ("2026-12-16", "Unverified (after report day)", "age unknown"),
+        ("", "TAC date unavailable", "age unknown"),
+        ("invalid", "TAC date unavailable", "age unknown"),
+    ],
+)
+def test_tac_observation_at_each_citation(book, day, warning, age):
+    book[1]["csone"]["as_of"] = day
+    rows = [
+        r
+        for r in report(book)["rows"]
+        if r[0] == "Example South" and r[1] in ("TAC", "Shared defect", "Coverage")
+    ]
+    assert len(rows) == 4
+    for row in rows:
+        assert warning in row[4]
+        if day.startswith("2026"):
+            assert f"TAC snapshot {day}" in row[4]
+        if not warning:
+            assert "Historical only" not in row[4]
+    assert age in rows[0][4]
+
+
+@pytest.mark.parametrize("index", [0, 2])
+def test_case_cannot_postdate_snapshot(book, index):
+    cases = book[1]["csone"]["recent_cases"]
+    cases[index]["opened"] = "2026-12-11"
+    cases[1] = dict(cases[0])
+    sr = cases[index]["sr_number"]
+    rows = report(book)["rows"]
+    (bad,) = [r for r in rows if r[5] == "SR " + sr]
+    assert "Unverified (opened 2026-12-11 after snapshot)" in bad[4]
+    assert "d open" not in bad[4]
+    (good,) = [r for r in rows if r[1] == "TAC" and r != bad]
+    assert "Unverified" not in good[4]
+    (shared,) = [r for r in rows if r[1] == "Shared defect"]
+    assert "Verify dates for SR " + sr in shared[4]
+    assert shared[5] == "700000101, 700000102"
+    assert any(
+        r[1] == "Coverage" and "Case opened after TAC snapshot" in r[2] for r in rows
+    )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "2026-12-10/12",
+        "2026-12-10 to 2026-12-11",
+        "2026-12-10 approx",
+        "2026-12-10T32:00:00",
+        "2026-12-10T12:00+01:60",
+        "2026-02-29",
+        "2026-12",
+        "2026",
+        "4,5,678",
+    ],
+)
+def test_invalid_evidence_date_never_becomes_calendar_day(book, bad):
+    from csconsole_myagent.formats import StoredAccount, StoredPlan, StoredPulse
+    from csconsole_myagent.local_app import _stored_account_dict
+
+    name = "Example South"
+    account = _stored_account_dict(
+        StoredAccount(
+            name,
+            plans=[
+                StoredPlan(
+                    name,
+                    plan_name="Example plan",
+                    status="Open",
+                    next_action="Check evidence",
+                    record_id="A" * 18,
+                    next_action_due=bad,
+                )
+            ],
+            pulse=StoredPulse(name, pulse="Green", created=bad),
+        )
+    )
+    assert not account["plans"][0]["due_iso"] and not account["plans"][0]["overdue"]
+    assert not account["pulse"]["created_iso"]
+    account["csone"] = dict(book[1]["csone"], as_of=bad)
+    r = report([account])
+    assert not r["deadlines"]
+    assert "action date missing" in str(r["rows"])
+    assert "Unverified · date unavailable" in str(r["rows"])
+    assert "TAC date unavailable" in str(r["rows"])
+    assert "age unknown" in str(r["rows"])
+    assert not any(row[1] == "Overdue" for row in r["rows"])
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2024-02-29",
+        "2024-02-29T23:59:59.1234567-05:00",
+        "2024-02-29 00:00:00+0900",
+        "2024-02-29T00:45Z",
+        "02/29/2024",
+        "2024/02/29",
+        45351.75,
+        "45,351.75",
+    ],
+)
+def test_source_calendar_day_preserved(value):
+    from csconsole_myagent.manager_review import report_day
+
+    assert report_day(value) == date(2024, 2, 29)
+
+
+def test_action_owner_is_current_across_deadlines(book):
+    a = upcoming_book(book)
+    a["plans"] = [dict(a["plans"][1], due_iso="2026-12-16")]
+    prior = earlier(book)
+    plan = a["plans"][0]
+    plan.update(due_iso="2026-12-12", next_action_owner_name="Riley")
+    for owner in ("Riley", ""):
+        plan["next_action_owner_name"] = owner
+        r = report(book, prior)
+        actual = {row[1]: row[3] for row in r["rows"]
+                  if row[0] == a["account_name"] and row[1] in ("Overdue", "Due date changed")}
+        label = (owner or "Unconfirmed") + " (plan contact: Alex)"
+        assert actual == {"Overdue": label, "Due date changed": label}
+        assert "Sam" not in str(r)
+        assert "Alex" not in str(r["baseline"])

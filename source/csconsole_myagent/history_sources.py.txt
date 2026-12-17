@@ -1,0 +1,314 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+class Registry:
+    owner: str
+    binding: Binding
+    expires: date
+    sources: tuple[Snapshot, ...]
+
+    @classmethod
+    def load(cls, path, digest, today):
+        raw = _bytes(Path(path), 65536)
+        require(hashlib.sha256(raw).hexdigest() == digest)
+        data = json.loads(raw, object_pairs_hook=_unique)
+        require(
+            set(data)
+            == {
+                "owner_id",
+                "account_id",
+                "account_name",
+                "plan_id",
+                "expires",
+                "sources",
+            }
+        )
+        for key in ("owner_id", "account_id", "plan_id"):
+            require(re.fullmatch("[A-Za-z0-9]{18}", data[key]))
+        binding = Binding(data["account_id"], data["account_name"], data["plan_id"])
+        require(
+            binding.account_name.strip()
+            and binding.account_name.strip() == binding.account_name
+        )
+        expiry = date.fromisoformat(data["expires"])
+        require(today <= expiry)
+        sources = []
+        for provider, spec in data["sources"].items():
+            require(
+                provider in PROVIDERS
+                and set(spec)
+                == {
+                    "directory",
+                    "sentinel",
+                    "sha256",
+                    "customer_id",
+                    "customer_name",
+                    "as_of",
+                }
+            )
+            require(
+                type(spec["customer_id"]) is int
+                and spec["customer_id"] > 0
+                and spec["customer_name"].strip()
+            )
+            require(re.fullmatch("[0-9a-f]{64}", spec["sha256"]))
+            snapshot = Snapshot(
+                provider,
+                binding.account_id,
+                Path(spec["directory"]),
+                Path(spec["sentinel"]),
+                spec["sha256"],
+                spec["customer_id"],
+                spec["customer_name"],
+                date.fromisoformat(spec["as_of"]),
+            )
+            require(
+                snapshot.as_of <= today
+                and snapshot.directory.is_absolute()
+                and snapshot.sentinel.is_absolute()
+            )
+            sources.append(snapshot)
+        require(sources and len({s.directory for s in sources}) == len(sources))
+        return cls(data["owner_id"], binding, expiry, tuple(sources))
+
+    def run(self, session, identity, today):
+        from .draft import _account_ids_for_name
+
+        require(identity.sfdc_user_id == self.owner and today <= self.expires)
+        b = self.binding
+        require(b.account_id in _account_ids_for_name(session, b.account_name))
+        stored = _warehouse(session, b, self.owner)
+        limited = []
+        loaded = {}
+
+        def bounded(source):
+            def read(account):
+                try:
+                    try:
+                        before = source.revision()
+                    except (OSError, ValueError, RuntimeError):
+                        return None
+                    result = source(account)
+                    if result is not None:
+                        loaded[source] = before
+                    return result
+                except RowLimit:
+                    limited.append(source.provider)
+                    return None
+
+            return read
+
+        result = review(
+            stored,
+            selected_id=b.account_id,
+            authorized=(b,),
+            warehouse_as_of=today,
+            today=today,
+            readers={s.provider: bounded(s) for s in self.sources},
+        )
+        for source, revision in loaded.items():
+            require(source.revision() == revision)
+        for provider in limited:
+            result["sources"][provider] = "Over 500 case rows · source withheld"
+        result["disabled"] = [
+            p for p in PROVIDERS if p not in {s.provider for s in self.sources}
+        ]
+        result["stale"] = [
+            s.provider
+            for s in self.sources
+            if result["sources"][s.provider] == s.as_of.isoformat()
+            and (today - s.as_of).days > 30
+        ]
+        return result

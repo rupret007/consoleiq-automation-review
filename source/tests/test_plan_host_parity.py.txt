@@ -1,0 +1,297 @@
+"""Offline calibration of the actual cockpit HTTP and Cursor stdio entry points."""
+
+import json
+import os
+import threading
+import time
+from contextlib import contextmanager
+from http.client import HTTPConnection
+
+import pytest
+
+from scripts.browser_transport import server, specs
+from scripts.check_browser_mcp import check_rehearsal_setup
+
+PHASES = (
+    "connect",
+    "paste_evidence",
+    "evidence",
+    "paste_request",
+    "request",
+    "preview",
+    "send_confirmation",
+    "paste_lookup",
+    "lookup",
+    "verify",
+    "complete",
+)
+ACCOUNT = "BU - ACME ENTERPRISE CORP"
+
+
+@contextmanager
+def cockpit():
+    from csconsole_myagent import local_app
+
+    with local_app.create_app_server(port=0, idle_seconds=0) as app:
+
+        def post(**args):
+            conn = HTTPConnection("127.0.0.1", app.server_port, timeout=120)
+            try:
+                conn.request(
+                    "POST",
+                    "/api/runs/browser",
+                    json.dumps(args),
+                    {
+                        "Content-Type": "application/json",
+                        "X-CSConsole-Token": app.csrf_token,
+                    },
+                )
+                result = conn.getresponse()
+                assert result.status == 200
+                return json.load(result)
+            finally:
+                conn.close()
+
+        thread = threading.Thread(target=app.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield post
+        finally:
+            app.shutdown()
+            thread.join(timeout=5)
+
+
+def exercise(call):
+    assert call(action="modes")["modes"] == ["rehearsal"]
+    start = time.perf_counter()
+    turn = call(action="start", mode="rehearsal")
+    used = set()
+    transcript = []
+    pending = ""
+    for phase in PHASES:
+        assert turn["ok"] and turn["phase"] == phase
+        assert turn["account"] == ACCOUNT and turn["mode"] == "rehearsal"
+        assert turn["terminal"] == (phase == "complete")
+        transcript.append((phase, turn["text"], turn["children"]))
+        if phase == "complete":
+            assert "Ledger checked" in turn["text"]
+            break
+        if phase.startswith("paste_") or phase == "preview":
+            pending = turn["text"]
+        elif phase in ("evidence", "request", "send_confirmation", "lookup"):
+            assert pending and turn["text"] == pending
+            pending = ""
+        assert len(turn["children"]) == (3 if phase == "preview" else 0)
+        assert turn["approval"] and turn["approval"] not in used
+        used.add(turn["approval"])
+        turn = call(
+            action="approve",
+            session=turn["session"],
+            approval=turn["approval"],
+            account=ACCOUNT,
+            children=[1, 2, 3] if phase == "preview" else [],
+        )
+    assert len(used) == 10
+    return transcript, time.perf_counter() - start
+
+
+@pytest.mark.skipif(
+    os.getenv("CONSOLEIQ_TEST_GUIDED") != "1", reason="Opt-in local Chromium"
+)
+def test_rehearsal_parity(tmp_path, monkeypatch):
+    assert "playwright-browser" not in specs
+    check_rehearsal_setup()
+    for key, value in {
+        "CS_CONSOLE_MCP_HOME": str(tmp_path),
+        "CONSOLEIQ_BROWSER_MODE": "",
+        "CS_MCP_WRITE_ENABLED": "0",
+        "CSCONSOLE_ENABLE_MCP_WRITE": "0",
+        "UV_OFFLINE": "1",
+        "npm_config_offline": "true",
+    }.items():
+        monkeypatch.setenv(key, value)
+    with cockpit() as post:
+        setup = post(action="readiness")
+        assert setup["mode"] == "rehearsal"
+        standalone, http_time = exercise(post)
+    with server("consoleiq-browser", [], tmp_path, quiet=True) as call:
+        cursor_setup = json.loads(call("guided_review", action="readiness"))
+        for key in ("mode", "scope"):
+            assert cursor_setup[key] == setup[key]
+        # Cursor and the cockpit may have different optional dependencies.
+        for status in (setup, cursor_setup):
+            assert status["optional_reader"] in {"Package not found", "Package detected", "Check setup"}
+        assert all(cursor_setup["checks"].values())
+        cursor, stdio_time = exercise(
+            lambda **args: json.loads(call("guided_review", **args))
+        )
+    print(
+        f"One fictional plan, 10 approvals, cockpit {http_time:.1f}s, Cursor MCP {stdio_time:.1f}s"
+    )
+    assert standalone == cursor
+
+
+@pytest.mark.parametrize("controller", ["cursor_agent_hub", "standalone_cockpit"])
+@pytest.mark.parametrize(
+    "fault",
+    ["cancel", "stale", "expired", "wrong_tab", "changed_preview", "wrong_account"],
+)
+def test_no_confirmation_on_interruption(controller, fault, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from scripts import guided_browser as guide
+    from scripts.controlled_tab import ControlledTab
+
+    host = guide.Host(controller)
+    s = host.active = guide.Session(controller)
+    s.account, s.aid = ACCOUNT, "example-id"
+    s.run, s.mode, s.key = tmp_path, "plan", "example"
+    s.tab = Mock()
+    s.tab.room = "write"
+    s.expected = {"text": "confirm", "turns": [["Approved preview", []]]}
+    s.tab.probe.return_value = s.expected
+    s.msg = {"text": "Example only"}
+    s.baseline_hash = guide.kit.sha256_text("{}")
+    monkeypatch.setattr(
+        guide.run_controller,
+        "read_owner",
+        lambda _: {"key_digest": guide.run_controller.digest(s.key)},
+    )
+    monkeypatch.setattr(guide.cockpit_plan, "verify_review", Mock())
+    monkeypatch.setattr(guide.kit, "load_json", lambda _: {})
+    monkeypatch.setattr(guide.kit, "find_message", lambda *_: s.msg)
+    turn = s.offer("send_confirmation", "confirm")
+    args = {
+        "action": "approve",
+        "session": s.sid,
+        "account": ACCOUNT,
+        "approval": turn["approval"],
+    }
+    try:
+        if fault == "cancel":
+            assert host.handle({"action": "cancel", "session": s.sid})["terminal"]
+        elif fault == "stale":
+            args["approval"] = "prior-turn"
+        elif fault == "wrong_account":
+            args["account"] = ACCOUNT + " EAST"
+        elif fault == "expired":
+
+            def expire():
+                s.expires = 0
+                return s.expected
+
+            s.tab.probe.side_effect = expire
+        elif fault == "wrong_tab":
+            s.tab.select.side_effect = lambda _: ControlledTab.unique_tab(
+                "write", [(0, "read")]
+            )
+        else:
+            s.tab.probe.return_value = {
+                **s.expected,
+                "turns": [["Changed preview", []]],
+            }
+        response = host.handle(args)
+        assert not response["ok"]
+        expected = {
+            "cancel": "No matching session",
+            "stale": "Stale approval",
+            "expired": "expired before dispatch",
+            "wrong_account": "Type the exact account",
+            "wrong_tab": "Missing or duplicate assistant tab",
+            "changed_preview": "Review changed",
+        }
+        assert expected[fault] in response["message"]
+        if fault != "stale":
+            assert host.active is None
+        s.tab.dispatch.assert_not_called()
+        if fault == "wrong_account":
+            assert not s.tab.mock_calls
+            assert not list(tmp_path.glob("approval-*.json"))
+            replay = host.handle({**args, "account": ACCOUNT})
+            assert "No matching session" in replay["message"]
+    finally:
+        host.close()
+
+
+@pytest.mark.parametrize("controller", ["cursor_agent_hub", "standalone_cockpit"])
+@pytest.mark.parametrize(
+    "switch_customer", [False, True], ids=["second-plan", "new-account"]
+)
+def test_delayed_approval_cannot_cross_into_successor(
+    controller, switch_customer, tmp_path, monkeypatch
+):
+    """Delayed events must neither send nor cancel the new operator's review."""
+    from unittest.mock import Mock
+
+    from scripts import guided_browser as guide
+
+    host = guide.Host(controller)
+    monkeypatch.setattr(guide.cockpit_plan, "verify_review", Mock())
+    messages = {}
+    monkeypatch.setattr(guide.kit, "find_message", lambda run, mid: messages[run, mid])
+
+    def pending(mid, account, aid):
+        s = host.active = guide.Session(controller)
+        s.account, s.aid = account, aid
+        s.run, s.mode, s.mid = tmp_path / mid, "plan", mid
+        s.run.mkdir()
+        s.key = s.stack.enter_context(guide.run_controller.lease(s.run, controller))
+        s.msg = messages[s.run, mid] = {"text": f"Example plan {mid} for {account}"}
+        baseline = guide.kit.baseline_path(s.run, account)
+        baseline.parent.mkdir()
+        baseline.write_text("{}")
+        s.baseline_hash = guide.kit.sha256_text("{}")
+        s.tab = Mock(room="write")
+        s.expected = {"text": "confirm", "turns": [[s.msg["text"], []]]}
+        s.tab.probe.return_value = s.expected
+        # Model a lost receipt immediately after the only legitimate dispatch.
+        s.tab.dispatch.side_effect = guide.Stop("Receipt unavailable")
+        turn = s.offer("send_confirmation", "confirm")
+        return s, {
+            "action": "approve",
+            "session": s.sid,
+            "account": account,
+            "approval": turn["approval"],
+        }
+
+    try:
+        old, delayed = pending("first", "Example North", "north")
+        cancel = {"action": "cancel", "session": old.sid}
+        assert host.handle(cancel)["ok"]
+        assert guide.run_controller.read_owner(old.run) is None
+        account, aid = (
+            ("Example Northeast", "northeast")
+            if switch_customer
+            else (old.account, old.aid)
+        )
+        new, current = pending("second", account, aid)
+        # A cancelled timer may have been waiting for the host lock.
+        host.expire(delayed["approval"])
+        for event, reason in [
+            (cancel, "No matching session"),
+            (delayed, "No matching session"),
+            ({**current, "session": old.sid}, "No matching session"),
+            ({**current, "approval": delayed["approval"]}, "Stale approval"),
+        ]:
+            result = host.handle(event)
+            assert not result["ok"] and reason in result["message"]
+            assert host.active is new and new.approval_nonce == current["approval"]
+            assert guide.run_controller.read_owner(new.run)[
+                "key_digest"
+            ] == guide.run_controller.digest(new.key)
+        assert not old.tab.mock_calls and not new.tab.mock_calls
+        assert not list(tmp_path.glob("*/approval-*.json"))
+
+        outcome = host.handle(current)
+        assert outcome["terminal"] and "Receipt unavailable" in outcome["message"]
+        assert host.active is None and guide.run_controller.read_owner(new.run) is None
+        assert "No matching session" in host.handle(current)["message"]
+        new.tab.dispatch.assert_called_once_with(new.expected)
+        (approval_file,) = tmp_path.glob("*/approval-*.json")
+        audit = json.loads(approval_file.read_text())
+        assert audit["session"] == new.sid and audit["id"] == new.mid
+        assert audit["review"] == guide.kit.sha256_text(
+            json.dumps(new.expected, sort_keys=True)
+        )
+    finally:
+        host.close()

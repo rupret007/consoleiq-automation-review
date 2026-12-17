@@ -1,0 +1,44 @@
+# Stage 74 · Customer Success Assistant account reads
+
+## Goal prompt
+
+Compare the replies a service manager could see with the evidence needed to propose a milestone. Accept an alternative only if all fields survive the conversion and the existing account gates still pass. Exercise complete and incomplete fictional replies through the guided reader. Refuse uncertain input without staging, retrying or disclosing the response.
+
+## What can establish a baseline?
+
+| Reply | Decision |
+| --- | --- |
+| One complete JSON object, optionally in a JSON fence | Preferred. Parse exactly once and validate the full object. |
+| One Account Baseline card | Accept only the contract below. This is a requested response layout tested with a simulator. Actual service support is unknown. |
+| Plan table, single plan detail, preview or receipt | Stop. None proves the remaining records, catalog or all pages were supplied. A single-record check has its own rules. |
+| Links, prose, hidden pagination, multiple blocks, partial or conflicting data | Stop. Inspect locally. Never interpret missing rows as an empty result. |
+
+## Fictional card example
+
+The heading is required. Use each label once. A label may be bold and may have a dash bullet. Account and Account ID are text. Flags are lowercase JSON booleans. Each list must be a single JSON array on its own labelled line. This fallback still needs structured lists. It cannot reconstruct an omitted field from a rendered table.
+
+```text
+Account Baseline
+Account: Fictional Library
+Account ID: fiction-only
+Complete: true
+Truncated: false
+Plans: []
+Barriers: []
+Pulses: []
+Templates: ["General"]
+Root Causes: ["Login"]
+Products: ["Voice"]
+Owned Products: ["Voice"]
+```
+
+Only use empty lists for verified empty collections. Both formats require exact account identity, explicit completeness, all lists, named templates and owned products. Plans and barriers need distinct identifiers, product, title, status, description and lists of service requests and defects. Plans need a valid target date. Barriers need a reason. Pulse records require product, color, period, category, comment, submitter and submission date. A complete flag cannot prove that the assistant actually read every page.
+
+## Qualification and operator handoff
+
+1. Compare both layouts for exact equality after parsing. Include non-ASCII descriptions, punctuation, reordered fields and explicitly empty lists.
+2. Test conflicting identities, missing columns, duplicate keys and identifiers, hidden links, invalid dates and numbers, partial pages, extra text and malformed labels. Use Claude High only for fictional adversarial examples.
+3. Render a labelled reply through the local Chromium rehearsal. Keep the two-plan sequence on the JSON path. Preserve separate approval before every paste and every send.
+4. On the authorized Mac, record only a format category and the [fixed read-check report](ASSISTANT_READ_CHECK.md). Never send the actual response. If neither layout is available, request a fully fictional service example showing labels, pagination, omitted fields and the representation of verified empty results. Do not weaken validation to get a pass.
+
+No live service call, production approval, connector change or release is part of this stage.

@@ -1,0 +1,202 @@
+"""Offline operator stops between approval of a preview and final dispatch."""
+
+from unittest.mock import Mock
+
+import pytest
+
+from scripts import cockpit_records, guided_browser
+from scripts.cockpit_plan import source_digest
+
+
+@pytest.fixture
+def review(tmp_path, monkeypatch):
+    host = guided_browser.Host("standalone_cockpit")
+    s = host.active = guided_browser.Session(host.owner)
+    s.account, s.aid = "Fictional account", "example-id"
+    s.run, s.mode, s.key = tmp_path, "plan", "lease"
+    s.mid, s.msg = "example", {"text": "Fictional draft"}
+    s.tab = Mock()
+    s.expected = {"text": "", "turns": [["Current preview", []]]}
+    s.tab.probe.side_effect = lambda: s.expected
+    s.tab.prepare.side_effect = lambda room, text: {**s.expected, "text": text}
+    s.tip = Mock(return_value="reviewed")
+    monkeypatch.setattr(
+        guided_browser.run_controller,
+        "read_owner",
+        lambda _: {"key_digest": guided_browser.run_controller.digest(s.key)},
+    )
+    path = tmp_path / "evidence.json"
+    path.write_text("{}")
+    s.review = Mock(paths=[path])
+    s.flow = cockpit_records.RecordFlow(s, "plan_update")
+    s.flow.data = {"source": source_digest([path])}
+    s.flow.validate = Mock()
+    try:
+        yield host, s
+    finally:
+        host.close()
+
+
+def approve(host, s, turn):
+    return host.handle(
+        {
+            "action": "approve",
+            "session": s.sid,
+            "approval": turn["approval"],
+            "account": s.account,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "cancel",
+        "expired",
+        "changed",
+        "replay",
+        "source",
+        "tip",
+        "manual_edit",
+        "restart",
+    ],
+)
+def test_no_attempt_without_fresh_send(review, fault):
+    host, s = review
+    preview = s.offer("record_preview", "confirm")
+    send = approve(host, s, preview)
+    assert send["phase"] == "record_send_confirmation"
+    assert send["approval"] != preview["approval"]
+    assert send["detail"] == "Current preview"
+    s.tab.prepare.assert_called_once_with("write", "confirm")
+    assert not s.flow.confirmation_attempted()
+    if fault == "cancel":
+        assert host.handle({"action": "cancel", "session": s.sid})["terminal"]
+    elif fault == "expired":
+        s.expires = 0
+    elif fault == "changed":
+        s.tab.probe.side_effect = lambda: {
+            **s.expected,
+            "turns": [["Other preview", []]],
+        }
+    elif fault == "replay":
+        send = preview
+    elif fault == "source":
+        s.review.paths[0].write_text('{"changed":true}')
+    elif fault == "tip":
+        s.tip.return_value = "newer"
+    elif fault == "manual_edit":
+        s.tab.probe.side_effect = lambda: {**s.expected, "text": "changed"}
+    else:
+        host.close()
+        host = guided_browser.Host("standalone_cockpit")
+    assert not approve(host, s, send)["ok"]
+    s.tab.dispatch.assert_not_called()
+    assert not list(s.run.glob("confirmation-*.json"))
+
+
+@pytest.mark.parametrize("moment", ["before", "during"])
+def test_preflight_change_prevents_send(review, moment):
+    host, s = review
+    if moment == "before":
+        s.tab.probe.side_effect = lambda: {"text": "", "turns": []}
+    else:
+        s.tab.prepare.side_effect = lambda room, text: {"text": text, "turns": []}
+    offer = s.offer("paste_record_request", s.msg["text"])
+    assert not approve(host, s, offer)["ok"]
+    assert s.tab.prepare.call_count == (moment == "during")
+    s.tab.dispatch.assert_not_called()
+    assert not s.flow.confirmation_attempted()
+
+
+@pytest.mark.parametrize("phase", ["paste_record_request", "record_preview"])
+def test_changed_ledger_during_paste_never_rebinds_approval(review, phase):
+    host, s = review
+
+    def change_tip(room, text):
+        s.tip.return_value = "different"
+        return {**s.expected, "text": text}
+
+    s.tab.prepare.side_effect = change_tip
+    draft = s.msg["text"] if phase == "paste_record_request" else "confirm"
+    response = approve(host, s, s.offer(phase, draft))
+    assert not response["ok"] and response["terminal"]
+    s.tab.prepare.assert_called_once()
+    s.tab.dispatch.assert_not_called()
+    assert not list(s.run.glob("confirmation-*.json"))
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [
+        "paste_record_preflight",
+        "paste_record_request",
+        "record_request",
+        "record_preview",
+        "record_send_confirmation",
+    ],
+)
+def test_recovery_refuses_all_change_turns(review, phase):
+    host, s = review
+    s.mode = "reconcile"
+    response = approve(host, s, s.offer(phase, "confirm"))
+    assert not response["ok"] and response["terminal"]
+    s.tab.prepare.assert_not_called()
+    s.tab.dispatch.assert_not_called()
+    assert not list(s.run.glob("confirmation-*.json"))
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [
+        "paste_record_preflight",
+        "paste_record_lookup",
+        "record_preflight",
+        "record_lookup",
+    ],
+)
+def test_edited_read_never_pastes_or_sends(review, phase):
+    host, s = review
+    s.flow.data.update(
+        kind="plan_update",
+        account=s.account,
+        account_id=s.aid,
+        target={"record_id": "example"},
+        after={"status": "Open"},
+    )
+    offer = s.offer(phase, "Unreviewed alternate request")
+    s.expected = {"text": offer["text"], "turns": []}
+    result = approve(host, s, offer)
+    assert not result["ok"] and result["terminal"]
+    s.tab.prepare.assert_not_called()
+    s.tab.dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["pulse", "barrier"])
+def test_reopened_draft_stops_before_paste_for_ambiguous_coverage(review, kind):
+    _, s = review
+    s.flow.kind = kind
+    s.review.base = {
+        "pulses": [],
+        "barriers": [
+            {
+                "product": "VOICE  HUB",
+                "status": "Open",
+                "reason": "Access",
+                "title": "Other",
+                "sr_numbers": [],
+                "defect_ids": [],
+            }
+        ],
+    }
+    s.review.check = {
+        "cases": [{"sr_number": "700000123", "closed_date": "", "defect_ids": []}]
+    }
+    s.flow.data.update(
+        after={"product": "Voice Hub", "color": "Green", "title": "Sign in", "reason": "Access"},
+        target={"period": "Q2 FY27"},
+        gated={"sr_numbers": ["700000123"]},
+    )
+    with pytest.raises(guided_browser.Stop, match="Green|existing barrier"):
+        s.flow.resume()
+    assert not s.tab.mock_calls

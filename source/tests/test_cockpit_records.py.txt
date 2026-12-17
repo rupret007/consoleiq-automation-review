@@ -14,7 +14,7 @@ from scripts.record_fixture import RecordAssistant
 
 @pytest.mark.skipif(os.getenv("CONSOLEIQ_TEST_GUIDED") != "1", reason="Opt-in Chromium")
 @pytest.mark.parametrize(
-    "operation", ["plan_update", "resolve", "barrier", "item_update", "cancel"]
+    "operation", ["plan_update", "resolve", "barrier", "item_update", "cancel", "pulse"]
 )
 def test_record_ui(tmp_path, monkeypatch, operation):
     from playwright.sync_api import expect, sync_playwright
@@ -28,7 +28,7 @@ def test_record_ui(tmp_path, monkeypatch, operation):
     try:
         with sync_playwright() as pw:
             page = pw.chromium.launch(
-                executable_path=os.getenv("CHROME_PATH")
+                executable_path=os.getenv("CHROME_PATH"), chromium_sandbox=True
             ).new_page()
             errors = []
             page.on("pageerror", errors.append)
@@ -46,20 +46,25 @@ def test_record_ui(tmp_path, monkeypatch, operation):
                 "record_draft",
                 "record_stage",
                 "record_staged",
+                "paste_record_preflight",
                 "record_preflight",
+                "paste_record_request",
                 "record_request",
                 "record_preview",
+                "record_send_confirmation",
+                "paste_record_lookup",
                 "record_lookup",
-                *(["record_assist", "record_lookup"] if operation == "resolve" else []),
+                *(["record_assist", "paste_record_lookup", "record_lookup"] if operation == "resolve" else []),
                 "record_verify",
             ]
             for i, step in enumerate(
                 [
                     "connect",
+                    "paste_evidence",
                     "evidence",
+                    "paste_baseline",
                     "baseline",
                     *steps,
-                    *(steps if operation == "plan_update" else []),
                     "complete",
                 ]
             ):
@@ -67,15 +72,23 @@ def test_record_ui(tmp_path, monkeypatch, operation):
                     "· " + step, timeout=45000
                 )
                 if step == "complete":
+                    assert page.is_enabled("#record-operation")
                     break
-                pulse = i >= 11
+                assert page.is_disabled("#record-operation")
+                if step == "evidence":
+                    assert "interactions_read" in page.inner_text("#guide-turn")
+                    if operation == "barrier":
+                        assert "barrier_candidates" in page.inner_text("#guide-turn")
+                    if operation == "pulse":
+                        assert "Customer Pulse only" in page.inner_text("#guide-turn")
+                pulse = operation == "pulse"
                 if step == "record_draft":
                     if pulse:
                         for key in ("product", "category"):
                             page.select_option("#record-" + key, index=1)
                         page.select_option("#record-color", "Yellow")
                         page.fill(
-                            "#record-comment", "Rollout pending production validation."
+                            "#record-comment", "Customer values the weekly updates but is concerned about the timeline."
                         )
                         page.check("#record-permanent")
                         page.check("#record-supersede")
@@ -88,8 +101,9 @@ def test_record_ui(tmp_path, monkeypatch, operation):
                         page.check("#record-close_ack")
                     else:
                         if operation == "barrier":
-                            for key in ("product", "reason", "severity", "candidate"):
+                            for key in ("candidate", "product", "reason", "severity"):
                                 page.select_option("#record-" + key, index=1)
+                            assert "customer reported impact" in page.inner_text("#record-impact")
                             page.check("#record-blocked")
                         else:
                             page.select_option("#record-record_id", index=1)
@@ -108,17 +122,36 @@ def test_record_ui(tmp_path, monkeypatch, operation):
                                 page.check("#record-close_ack")
                                 page.check("#record-children_reviewed")
                             else:
-                                page.fill("#record-target_date", "2026-12-25")
+                                page.fill("#record-target_date", "2026-12-18")
                         page.fill(
                             "#record-description",
-                            "Transfer validation after peak traffic review.",
+                            "Reviewed the case with the customer and agreed on Friday follow-up.",
                         )
                     page.check("#record-reviewed")
-                if step == "record_verify" and operation == "plan_update" and not pulse:
-                    page.check("#record-next")
+                assert page.locator("#record-next").count() == 0
                 if step == "record_stage":
                     assert page.locator(".record-compare .changed").count() > 0
-                if step == "record_preview":
+                assert not page.input_value("#guide-name")
+                assert page.is_disabled("#guide-approve")
+                session = srv._browser_host.active
+                if step.startswith("paste_") or step == "record_preview":
+                    assert "Sending requires a separate approval" in page.inner_text("#guide-turn")
+                    assert "Paste" in page.inner_text("#guide-approve")
+                    assert session.text in page.text_content("#guide-turn")
+                if step in ("record_preflight", "paste_record_request"):
+                    assert session.entries()[-1]["to"] == "staged"
+                if step == "paste_record_request":
+                    assert session.text == session.msg["text"] and session.expected["text"] == ""
+                if step == "record_request":
+                    assert session.entries()[-1]["to"] == "pasted"
+                    assert session.expected["text"] == session.msg["text"]
+                if step in ("record_preview", "record_send_confirmation"):
+                    assert not session.flow.confirmation_attempted()
+                    assert session.expected["text"] == ("" if step == "record_preview" else "confirm")
+                    if step == "record_send_confirmation":
+                        assert "Send confirmation" in page.inner_text("#guide-approve")
+                    if pulse:
+                        assert "Permanent Customer Pulse" in page.inner_text("#guide-turn")
                     expect(page.locator("#guide-turn [aria-current=step]")).to_have_text("Confirm")
                     assert page.locator(".record-compare .changed").count() > 0
                     assert "Confirmation Required" in page.inner_text("#guide-turn")
@@ -173,7 +206,7 @@ def test_disconnect_after_save_reconciles_without_replay(monkeypatch):
         turn = s.start(
             {"mode": "rehearsal", "compose": True, "operation": "plan_update"}
         )
-        for phase in ("connect", "evidence", "baseline"):
+        for phase in ("connect", "paste_evidence", "evidence", "paste_baseline", "baseline"):
             assert turn["phase"] == phase
             turn = advance(turn)
         row = turn["model"]["plans"][0]
@@ -194,8 +227,11 @@ def test_disconnect_after_save_reconciles_without_replay(monkeypatch):
         s.flow = records.RecordFlow(s, "plan_update")
         s.flow.load(s.mid, s.tip())
         turn = s.flow.resume()
-        turn = advance(advance(turn))
-        assert turn["phase"] == "record_preview"
+        for phase in ("paste_record_preflight", "record_preflight", "paste_record_request", "record_request", "record_preview"):
+            assert turn["phase"] == phase
+            turn = advance(turn)
+        assert turn["phase"] == "record_send_confirmation"
+        assert not s.flow.confirmation_attempted()
         send = s.tab.dispatch
 
         def lost(expected):
@@ -214,6 +250,8 @@ def test_disconnect_after_save_reconciles_without_replay(monkeypatch):
         monkeypatch.setattr(records, "time", Mock(wraps=time, time=lambda: time.time() + 60))
         s.flow.load(s.mid, s.tip())
         turn = s.flow.resume()
+        assert turn["phase"] == "paste_record_lookup"
+        turn = advance(turn)
         assert turn["phase"] == "record_lookup"
         assert advance(advance(turn))["phase"] == "complete"
         assert [r["to"] for r in s.entries()] == [
@@ -259,7 +297,7 @@ def test_wrong_target_partial_and_mismatched_lookup_stop():
         records.parse_object('{"status":"Open","status":"Resolved"}')
 
 
-def test_pulse_requires_exact_period_operator_and_prior_approval():
+def test_pulse_requires_exact_period_operator_and_prior_approval(tmp_path):
     from types import SimpleNamespace
 
     product = "Webex Contact Center"
@@ -278,12 +316,18 @@ def test_pulse_requires_exact_period_operator_and_prior_approval():
         "pulses": [{**form, "color": "Gray", "submission_date": "2026-12-07"}],
         "barriers": [],
     }
-    entries = [{"id": "P1", "kind": "plan", "account": "Example", "to": "checked"}]
+    entries = []
+    base.update(account="Example", account_id="fiction")
+    packet = tmp_path / "evidence.json"
+    packet.write_text(json.dumps({"customer_evidence_packet": {
+        "account_context": {"account_name": "Example", "account_id": "fiction"},
+        "coverage": {"truncated": False}
+    }}))
     s = SimpleNamespace(
         entries=lambda: entries,
         account="Example",
         aid="fiction",
-        review=SimpleNamespace(base=base, source="digest"),
+        review=SimpleNamespace(base=base, source="digest", paths=[packet], assert_fresh=lambda: None),
         ws="start",
         we="end",
     )
@@ -298,6 +342,22 @@ def test_pulse_requires_exact_period_operator_and_prior_approval():
     ):
         with pytest.raises(records.ReviewError):
             records.build(s, "pulse", {**form, **bad})
+    prior = base["pulses"][0]
+    for change in ({"period": "q2  FY27"}, {"product": product.upper()}):
+        base["pulses"] = [{**prior, **change}]
+        with pytest.raises(records.ReviewError, match="exact"):
+            records.build(s, "pulse", form)
+    base["pulses"] = [{**prior, "period": "Q1 FY27"}]
+    assert records.build(s, "pulse", form)["before"] is None
+    base["pulses"] = [prior]
+    green = {**form, "color": "Green", "stable": True}
+    for label in (product.upper(), " Webex  Contact Center ", product):
+        base["barriers"] = [{"product": label, "status": "Open"}]
+        with pytest.raises(records.ReviewError, match="Green"):
+            records.build(s, "pulse", green)
+    base["barriers"] = [{"product": product + " Training", "status": "Open"}]
+    assert records.build(s, "pulse", green)["after"]["product"] == product
+    base["barriers"] = []
     data = records.build(s, "pulse", form)
     row = {
         **data["after"],
@@ -312,7 +372,13 @@ def test_pulse_requires_exact_period_operator_and_prior_approval():
     ):
         with pytest.raises(Stop):
             records.verify_read(data, json.dumps({**proof, **bad}), True)
-    entries[0]["to"] = "linked"
+    original = packet.read_text()
+    for changed in (original.replace('"fiction"', '"different"'), original.replace('false', 'true')):
+        packet.write_text(changed)
+        with pytest.raises(Stop, match="evidence and baseline"):
+            records.build(s, "pulse", form)
+    packet.write_text(original)
+    entries.append({"id": "P1", "kind": "plan", "account": "Example", "to": "checked"})
     with pytest.raises(Stop):
         records.build(s, "pulse", form)
 
@@ -404,6 +470,30 @@ def test_barrier_gates_and_unchanged_plan():
     }
     with pytest.raises(records.ReviewError, match="existing barrier"):
         records.build(s, "barrier", form)
+    case["defect_ids"] = ["CSCxx12345"]
+    other = {**row, "title": "Existing issue", "sr_numbers": ["700000001"],
+             "reason": "Other", "product": "Other"}
+    for change in (
+        {"defect_ids": [" cscXX12345 "]},
+        {"sr_numbers": [" SR 700123456 "]},
+        {"product": product.upper(), "reason": row["reason"].lower()},
+        {"title": "Transfer  blocked"},
+    ):
+        base["barriers"] = [{**other, **change}]
+        with pytest.raises(records.ReviewError, match="existing barrier"):
+            records.build(s, "barrier", form)
+    base["barriers"] = [row]
+    for missing in ("stable", "deployed", "accepted"):
+        evidence = dict(form, stable=True, deployed=True, accepted=True, evidence="Sandbox only")
+        evidence[missing] = False
+        with pytest.raises(records.ReviewError, match="48 clean"):
+            records.build(s, "resolve", evidence)
+    for status, detail in (("Open", ""), ("On Track", "Critical"), ("Unknown", "")):
+        plan = base["plans"][0]
+        base["plans"] = [{**plan, "status": status, "status_detail": detail}]
+        with pytest.raises(records.ReviewError):
+            records.build(s, "plan_update", {**form, "description": "New note"})
+        base["plans"] = [plan]
     with pytest.raises(records.ReviewError, match="48 clean"):
         records.build(s, "resolve", form)
     with pytest.raises(records.ReviewError, match="changed open plan"):

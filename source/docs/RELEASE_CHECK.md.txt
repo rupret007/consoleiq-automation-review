@@ -1,0 +1,56 @@
+# Stage 8 · Signed release checks
+
+## Goal prompt
+
+Give the person using ConsoleIQ a trustworthy answer to “Is there a newer build for my computer?” from Workstation health. Use the approved local sync folder only on request. Borrow AdoptIQ’s platform separation and TACTrack’s increasing build numbers. Isolate the product from both legacy feeds. Verify publisher, destination, freshness, identity and exact ZIP before displaying a notice. Keep keys outside the feed, use fictional fixtures, test the same source on independent Linux host, document the controls and push to private main. Stop before publishing, extraction, switching versions or automatic installation.
+
+## Plan and acceptance criteria
+
+1. Inventory existing bundle formats, optional dependencies, profile and session boundaries. Use a new product directory and a fixed path per channel, system and architecture. Leave each predecessor’s files unchanged.
+2. Freeze configuration at startup. Use a separately provisioned public verification key. Authenticate exact bytes before parsing fields. Reject mismatched destinations, duplicate keys, unsupported provider formats and expired notices.
+3. Verify artifact size, digest and archive structure locally. Persist a per-destination high-water mark only after validation. Accept a refreshed expiry for the same immutable release. Reject lower builds, version regressions and conflicting identities after restart.
+4. Expose an explicit check in the existing desktop panel with clear next steps. Keep paths, release notes and check results out of support files. No live connector, installation or CRM side effects.
+5. Test offline with ephemeral keys and interrupted sync, stale, malformed and cross-product inputs. Verify the real cockpit in Chromium, run portable checks on independent Linux host, review packaging and privacy, and update the operating guides. The rollback is to disable the check at startup.
+
+## Operator instructions
+
+Open **Status → Workstation health → Check for updates**. This is an explicit local check. Opening or refreshing health does not query the feed. No install, staging, background polling, browser automation or upload is performed. Your sync client may independently access the network. Release details stay out of the support download.
+
+| Result | Meaning and next step |
+| --- | --- |
+| Checks off | Expected on an unconfigured workstation. Continue using the current app. |
+| Update available | The signed package passed this check. Ask the release owner about the approved rollout. |
+| Installed build matches | Version, build and release identity matched the configured install record. This does not audit the files currently installed. |
+| Same version, installed build unknown | A source checkout or legacy install has no build receipt. The version alone cannot resolve a rebuild. |
+| Folder unavailable or incomplete | Verify both files finished syncing locally. Clear no locks or history. |
+| Expired, older, conflicting, wrong destination, invalid or unknown publisher | Leave the app unchanged. Check system time and ask the release owner to inspect the feed and trust settings. Never take a key from the feed. |
+
+## Administrator setup
+
+Use an approved Python environment with the optional `updates` extra. From a development checkout the isolated test command is `uv run --locked --extra updates --with pytest python -m pytest -q tests/test_release_check.py`. The rest of ConsoleIQ can run without the optional verifier.
+
+Provision these environment values in a trusted launcher outside the sync tree. Restart the cockpit after changes. Requests cannot set configuration. There is no default publisher or live release bundled with this feature.
+
+| Setting | Value |
+| --- | --- |
+| `CONSOLEIQ_RELEASE_ROOT` | Absolute canonical local directory containing the ConsoleIQ folder. Keep it separate from the application state directory. Unset to turn checks off. |
+| `CONSOLEIQ_RELEASE_KEY` | Independently approved Ed25519 public key, 32 bytes encoded as 64 lowercase hex digits. Provision a replacement out of band for rotation. |
+| `CONSOLEIQ_RELEASE_CHANNEL` | `stable` by default or explicitly `preview`. |
+| `CONSOLEIQ_RELEASE_BUILD` and `CONSOLEIQ_RELEASE_IDENTITY` | Optional pair. The trusted installation record supplies a positive build number and the immutable release digest printed by the metadata helper. Omit both on a source checkout. |
+
+The only feed files consulted are `ConsoleIQ/<channel>/<system>-<arch>/latest.json` and `ConsoleIQ-<build>.zip` in that same directory. Systems are darwin, windows or linux. Architectures are arm64 and x86_64. Linux is for offline qualification. Use regular local files and directories. Links, Windows reparse points and hard-linked files fail closed. If the workstation uses cloud placeholders, supply an approved fully local, ordinary directory. No search through sibling feeds occurs.
+
+## Release owner contract
+
+Only use a reviewed, login-free ConsoleIQ ZIP from the exact checkout. Inspect its contents independently for secrets and run data. The checker rejects known login artifacts, vendor wheels and common run files. These checks cannot identify arbitrary confidential content. Keep production signing credentials and actual releases outside this repository.
+
+Prepare the unsigned payload in an isolated build environment using `python -m scripts.release_payload` with an absolute ZIP path and all of `--system`, `--arch`, `--channel`, `--build`, `--key` (public only), `--commit` (full 40-character lowercase source SHA), `--expires` (inclusive UTC YYYY-MM-DD) and `--notes` (1–600 printable characters). The helper writes unsigned JSON bytes to stdout and the immutable identity to stderr. Preserve the bytes without shell re-encoding. It compares the two lockfiles to the checkout. Independently verify the commit and target architecture in the build environment.
+
+- A separate approved signer signs the byte string `ConsoleIQ-release-v1` followed by a zero byte and the exact UTF-8 payload. The envelope contains exactly `payload` and `signature`, each standard base64. See the ephemeral example in `tests/test_release_check.py`. A real release requires separate authorization.
+- Signed fields include product, channel, system, arch, key_id (SHA-256 of the raw public key), version, build, commit, locks, providers, notes, expires, size and sha256. The current reader expects the exact supported history schema lists for both providers. The immutable identity hashes compact ASCII-escaped, sorted JSON excluding expires and key_id. A refreshed notice may renew expiry or rotate keys without altering content.
+- Bound the envelope to 32 KiB, archive and declared uncompressed total to 512 MiB each, member count to 10,000 and each lockfile to 4 MiB. The checker reads ZIP integrity and the hashes of uv.lock and package-lock.json without extracting to disk. Verification applies only to the files seen during the check. Any future installer must reverify the exact bytes it uses.
+- Only a verified result can update `~/.csconsole-myagent/release-check.sqlite3`. One row per channel and platform stores build, version, immutable digest and last verified UTC day. A transaction prevents conflicting updates. A lower version or build, a changed identity at the same build, or an earlier observed day is refused. This assumes trusted launcher settings, local state and workstation time. A missing database loses prior observations. Expiry limits stale notices but cannot prove that sync is current.
+
+## Qualification and handoff
+
+Use ephemeral keys and test homes only. Enable `CONSOLEIQ_TEST_GUIDED=1` with `CHROME_PATH` to exercise the actual local cockpit in Chromium. Check both login-free bundle layouts and leave previous products' manifests intact. Validate real sync behavior and native Mac and Windows environments before any rollout. The next stage covers a separately authorized safe restart and rollback design. No installer or release was published in this stage.

@@ -1,0 +1,50 @@
+# Stage 16B · Review a record change in the standalone cockpit
+
+Choose **Runs → Guided browser review → Record operation → Rehearse record change**. Select one account and one kind of change. Each approval requires the exact account name again. Use the fictional customer first. The guided work pilot remains restricted to the configured test customer. Cursor supports the guided Action Plan creation path. Use the standalone cockpit for these record changes.
+
+## What each decision does
+
+| Step | What to check | What happens after approval |
+| --- | --- | --- |
+| Connect | Correct MyAgent and Customer Success Assistant tabs | The app prepares the evidence request for review. |
+| Evidence and baseline | Customer, dates, record type, source coverage and current account details | Each read has separate paste and send steps. Stop if the evidence is incomplete. |
+| Review and stage | Exact record, changed fields and source evidence | The app stages a local request. Read mode ends here. |
+| Check current | Review the read-only request for this record | Approve the paste and then the send. A mismatch with the expected prior state stops the change. |
+| Request | Compare current and proposed values and inspect the draft | **Paste change without sending** fills the composer. A separate **Send change request** asks for an assistant preview. |
+| Confirm | Review the actual preview and the exact confirmation text | **Paste confirmation without sending** enters the text. Only **Send confirmation to save this change** authorizes the save attempt. |
+| Verify | Check the fresh lookup request and then the returned identity and fields | Approve its paste, then its send. Accept a matching result to update the local ledger. |
+
+If a prompt changes, stop. The app checks visible assistant replies, composer text, source files, account and ledger. It cannot prove a hidden service-side conversation identity or guarantee that an assistant will always return the expected format.
+
+## What deserves extra scrutiny
+
+- For a plan update, check the existing record ID and dates. For a cancellation, check child impacts and the reason. Cancellation leaves a record.
+- For an Action Item, verify both the parent and item IDs. Do not substitute another item with a similar name.
+- For a new barrier, confirm an actual blocked capability and check for existing case or defect matches. Resolution requires the applicable evidence of deployment, stable production and customer acceptance.
+- For a permanent Customer Pulse, review the service manager's assessment and comment, product, period and submitter. A later pulse supersedes the prior assessment. Nothing here deletes the previous entry.
+
+## If the connection drops
+
+**Before sending confirmation**, an entered draft may remain in the assistant. Stop and inspect it. A paste creates no confirmation-attempt memo. An apparently matching record alone cannot establish that this session saved it.
+
+**After authorizing confirmation**, the app records the attempt before dispatch. A timeout may occur even when a save succeeds. The memo cannot prove persistence. Inspect the ledger and wait at least 45 seconds from the last change before an authorized recovery lookup. This wait is a local precaution. Review and separately approve the new read. Never repeat the change to see whether it worked.
+
+An assisted observation records a finding locally. If another read is offered, inspect and approve its paste and send separately. A missing, ambiguous or conflicting response cannot mark the ledger checked.
+
+## Offline regression checks
+
+Use fictional data and the pinned MCP installation. Run from the private checkout with local Chromium available.
+
+~~~bash
+CONSOLEIQ_TEST_GUIDED=1 uv run --with pytest --with playwright pytest -q tests/test_cockpit_records.py tests/test_record_checkpoint.py tests/test_record_assist.py
+~~~
+
+The tests cover the six operator scenarios, including cancellation as a plan status change, an incomplete lookup, a lost receipt and interruption before confirmation. They exercise the real local cockpit and Playwright MCP against simulated assistants. Corporate authentication, live assistant formatting and actual CSConsole persistence still require separate work-machine validation.
+
+## When labels differ
+
+An open barrier for “VOICE HUB” can affect a pulse for “Voice Hub”. The cockpit checks differences in capitalization and spacing before accepting Green. A similar spelling of the same product and period on a prior pulse also stops review until the exact identity is clear. A different quarter alone does not require superseding that earlier pulse.
+
+For barrier creation, inspect existing open records for the same case (including an SR prefix), defect, title or product and reason. Resolve ambiguous labels in the source and refresh the baseline. These comparisons only stop a possible collision. They never merge records, select a substitute or change the outgoing text. Different aliases and incomplete service data still need operator review.
+
+Use separate runs. Keep plan status distinct from status detail. For defect resolution, confirm deployment, 48 clean production hours including peak traffic and customer acceptance. A successful sandbox test alone cannot meet those checks. Choose a pulse from your direct assessment of the relationship and customer feedback. A clean baseline alone does not authorize Green.

@@ -1,0 +1,67 @@
+# Before the first sandbox Action Plan
+
+## Goal prompt
+
+Give a service manager a way to answer one question before reviewing several milestones for a customer. Can this standalone workstation collect usable Action Plan evidence and read the matching CSConsole account through the two browser assistants? Test the same read requests and validators the plan builder uses. End the check without drafting, staging, confirming or saving a record. Give the operator a short result safe to copy for support. Run offline with fictional data during engineering. Keep real sign-in and any authorized sandbox reads with the operator.
+
+## Why this comes next
+
+The local setup check can find missing software. The fictional workflow can exercise our browser controls. Neither tells the operator whether the work environment returns usable replies. A separate read check isolates that uncertainty before a multi-plan session. It also gives support a way to distinguish a browser issue from a data problem.
+
+## Operator path
+
+Open **Update CSConsole → Open guided browser review**. Run **Rehearse both reads with fictional data** first. For an authorized workstation check, launch the private app with `CONSOLEIQ_BROWSER_MODE=read ./launch.sh` in a fresh process. Release other browser controllers first. Choose up to 32 inclusive days in America/Chicago with known activity. Choose **Check both assistants · Read only**. The work target is the configured test account.
+
+| Approval | What to check | What happens next |
+| --- | --- | --- |
+| Check both tabs | Complete sign-in yourself. Check MyAgent and Customer Success Assistant. | Show the first request locally. |
+| Paste evidence request | Check account, dates and read-only scope. | Place the request in MyAgent. |
+| Send evidence request | Inspect the exact composer text. | Check one packet and show declared counts against received rows. |
+| Paste account lookup | Check those counts and the named account. | Open a fresh Customer Success Assistant conversation and paste a read-only lookup. |
+| Send read-only baseline request | Check the composer and account again. | Validate the reply, report the outcome and release control. |
+
+Type the exact account each time. Stop at any unexpected destination, instruction, confirmation or mismatch. A stopped session can leave unsent text in the browser. Inspect the composer before restarting. A new run always requires fresh evidence and approvals. No automatic retry or progression to the next plan.
+
+## Acceptance and engineering plan
+
+1. Keep the existing shared session engine, profile lock, temporary lease and browser read-back checks. Allow only the standalone read and rehearsal entry points. Refuse mixed starts, stale tokens, changed editors and workflow switches.
+2. Validate identity, window, declared counts, truncation, interactions and case data. Require activity for this milestone check. Verify baseline identity, completeness flags, required lists, product ownership data, templates and distinct plan identifiers. This tests input compatibility. Independent source pagination, completeness of the business history, write previews and saves remain untested.
+3. End in a temporary workspace. Do not add a resumable plan or persist the replies in the Runs list. The dedicated browser profile and assistant conversation histories have their own retention. Copy only the report button output. Do not attach logs, screenshots, URLs or raw replies.
+4. Test the standalone browser against two loopback assistants with a real Chromium and pinned Playwright MCP. Test false account, incorrect window, empty packet, truncated records, conflicting counts, stale approvals, changed composer, mixed mode and exception text containing a private marker. Verify release, temporary cleanup and absence of a write path. Repeat portable tests in an independent checkout on independent Linux host.
+5. On the work machine, confirm the real sign-in, assistant selection, editor read-back and reply formats. A read check grants no write approval. If a reply differs, record the stop code and request a fictional example of its shape before changing a parser.
+
+## Recover the last result
+
+In the same standalone app, open **Workstation health** and look for **Last two-assistant read check**. Refresh the checks if another window was open. You can recover the fixed report and see local guidance even after closing the review. **Copy read check report** copies only the report. Workstation health rechecks that the displayed result is current before copying. If it changed, review the refreshed result before deciding whether to copy it.
+
+The result is available to windows of this local process for up to 15 minutes. Starting another guided session or closing the host clears it sooner. An already open panel is a snapshot. Refresh to see changes. A busy controller can temporarily hide the result. No result means no evidence of success. The setup download excludes the result. Copies you make yourself are outside the app’s retention controls.
+
+The standalone read check and Cursor’s setup check have different scopes. Cursor can compare mode and runtime readiness and help interpret a manually shared code. It cannot retrieve the cockpit result via its guided tool. Do not run an evidence workflow to replace a lost diagnostic or send a request again automatically.
+
+## Support guide
+
+| Code | Next step |
+| --- | --- |
+| CANCELLED | Inspect the composer for unsent text. No approval carries forward. |
+| EXPIRED | The approval timer ended. Check the last completed step locally before starting a new check. |
+| SIGN_IN | Sign-in interrupted a read. Complete authentication personally, inspect the pending thread and use fresh approvals. |
+| UNKNOWN | The reason could not be classified. Inspect locally without replaying a send. |
+| SETUP or TABS | Check installation, mode, date range, browser ownership, sign-in and selected assistants. |
+| APPROVAL or EDITOR | Inspect any unsent text and restart with a fresh review. |
+| READ | Check whether the service completed one response and sign-in is still valid. |
+| PACKET_FORMAT | Expect one JSON fence around the evidence object. Check for extra prose, duplicate keys, invalid values or multiple replies. |
+| PACKET_IDENTITY | Stop. Compare the requested name and ID with the header and all source rows locally. |
+| PACKET_WINDOW | Check the inclusive Chicago start and end dates and the dates of individual activities. Older open cases can still be relevant. |
+| PACKET_COVERAGE | Check all pages and sources. Require explicit truncated=false. Never edit the flag. |
+| PACKET_COUNTS | Compare declared integer totals with actual list lengths, including evaluated issues and candidates when supplied. |
+| PACKET_FIELDS | Inspect required lists, item structure and remaining evidence validation locally. |
+| EMPTY | No customer interactions were returned for plan review. Check source access and use a window with known activity. |
+| BASELINE_FORMAT | Expect one JSON object, raw or fenced as JSON, or a complete [Account Baseline card](STAGE_74.md). Stop for tables alone, prose, missing lists, multiple replies or links. Note the format only. |
+| BASELINE_IDENTITY | Stop and compare the account name and ID locally. Never change the target to make validation pass. |
+| BASELINE_COVERAGE | Require complete=true and truncated=false. Independently verify all pages and never edit these flags to proceed. |
+| BASELINE_CATALOG | Check that owned products and templates were both available as nonempty lists of names. |
+| BASELINE_FIELDS | Inspect missing lists, incomplete record fields or conflicting nested ownership locally. |
+| BASELINE_IDS | Check for missing, malformed or repeated plan or barrier identifiers. Never choose one arbitrarily. |
+| BASELINE | Check that the assistant returned the complete account, lists, unique plans, products and templates in the requested structure. |
+
+For a desk review, send only the copied report with this question. “Which documented assistant behavior could explain this stage result? Distinguish documented requirements from assumptions. Provide a fictional example and a safe operator check. Do not request work data or execute any change.”

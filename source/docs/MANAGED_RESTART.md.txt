@@ -1,0 +1,58 @@
+# Stage 9 · Install on next safe restart and recover
+
+## Goal prompt
+
+Build an opt-in managed launcher for ConsoleIQ, separate from source checkouts and legacy installs. Automate the work after explicit approval without closing active customer work. Recover from a failed candidate without replaying a browser request or reverting user data. Qualify only with isolated fictional releases. No production keys, live feeds, published installers or changes to existing workstations.
+
+## Engineering and verification plan
+
+1. Inventory both predecessor updaters, current package layout, scheduler, run ledger and browser controller. Keep the stable launcher outside replaceable versions. Require a dedicated managed root and signed initial provisioning.
+2. Show the install choice only inside a managed server after a verified newer build. Bind the choice to the immutable release identity and this installation. Require explicit review of unsaved changes and other tabs. A failed, abandoned or interrupted shutdown must not authorize a later upgrade.
+3. Check server activity, report generation, controller locks, all run ledgers and storage before switching. Keep customer files, credentials, browser profile, preferences, case history and ledgers outside versions. Never kill another app or force an update through a blocked ledger.
+4. Under an exclusive launcher lock, consume one approved operation, copy the candidate into private storage and verify that copy. Bound paths and expansion, check free space, create an isolated environment and restore pinned dependencies offline. Verify installed identity and boot locally before promotion.
+5. Persist a recoverable selection using atomic replacement. Keep a previous working version and return to it if boot fails. Never automatically retry the same interrupted operation or dispatch user work during recovery.
+6. Exercise failures in extraction, dependency installation, signature or identity changes, locking, health and crash recovery. Verify an actual upgrade and fallback in a disposable home, repeat portable tests on independent Linux host, and gate native promotion on real Mac and Windows qualification. Document the controls and ship source only to private main.
+
+## Operator workflow
+
+The [Stage 11 shortcut](MANAGED_OPEN.md) combines first installation and launch on prepared machines.
+
+Only a separately provisioned managed cockpit can schedule an installation. A regular checkout, legacy launcher or Cursor session keeps its current behavior. No periodic updater is installed.
+
+1. Finish reports and customer work. Reconcile uncertain entries with a fresh lookup. Save any edits and close other tabs and controllers. Use a clean cockpit tab. A trusted edit on this page blocks approval until you reopen it, even if you subsequently saved the edit.
+2. In **Workstation health**, choose **Check for updates**. Review the version, channel, notes, build and package hash. If the offer is valid, choose **Install on next safe restart**. Cancel leaves the current session open.
+3. Confirm **Close safely and queue build …** only after checking other tabs and tools. The cockpit closes. Wait for the launcher to confirm the request. Close the old tab. A closed tab by itself never approves installation.
+4. Run the same managed launcher again. The launcher consumes the approval once, checks the package again, prepares the new environment and opens the local server. Use the URL it prints. If the launcher reports a deferral or restoration, check the reason with your administrator before approving again.
+
+A one-use offer expires after five minutes. A submitted request is tied to the active installation and the exact release identity. An interrupted staging attempt consumes that request. This is intentional. Review again before another attempt. Normal startup never retries a CRM message, grants a browser approval or processes a pending customer queue.
+
+## Administrator pilot setup
+
+Keep the supervisor in a trusted, fixed copy of the private application outside the managed directory. Use Python 3.11+ with the updates extra, uv, Node and npm. Follow [signed release checks](RELEASE_CHECK.md) to provision an independent public key, local feed and channel. Leave the optional installed-build variables unset in the supervisor. The launcher supplies them to its child from the selected installation. Do not run from a replaceable version or use the root of a sync folder for application state.
+
+Preload the approved uv and npm caches outside the user data directory in a controlled build environment. Restore the signed dependency locks with the same Python version and target platform. The managed runtime uses the updates, exports and live-sf extras plus the pinned Playwright MCP. The offline build skips dependency builds and npm lifecycle scripts. Missing wheels or packages stop preparation. The private warehouse distribution and live credentials are not bundled. Check required corporate dependencies separately before any deployment.
+
+From the trusted supervisor checkout, run the following commands only for an explicitly approved managed installation. These examples describe the interface. Use disposable homes and ephemeral signing fixtures for qualification.
+
+| Command | Effect |
+| --- | --- |
+| `python -m csconsole_myagent.managed open --browser` | Install on a clean first launch or use the existing managed selection. Open the local cockpit after successful startup. |
+| `python -m csconsole_myagent.managed provision` | Prepare the verified release as a fresh managed installation. Refuses to overwrite an existing selection. |
+| `python -m csconsole_myagent.managed run` | Start the active cockpit or process one previously approved upgrade. The default loopback port is 8765. Keep this terminal open. |
+| `python -m csconsole_myagent.managed cancel` | With the cockpit stopped, discard a queued approval. |
+| `python -m csconsole_myagent.managed rollback` | With the cockpit stopped, select and launch the retained predecessor after safety and integrity checks. This does not lower the signed channel’s highest observed build. |
+
+The launcher does not transfer source installations, repair credentials, update itself, change a historical database or uninstall older releases. Do not run a second installation against the same data. To stop new offers, unset the feed root in the trusted launcher. Use cancel to withdraw an outstanding request.
+
+## Safety and recovery checks
+
+- A launcher lock and a separate child lock protect a single local managed root. Startup uses the existing app startup lock and checks the recorded loopback port. The browser profile and existing run locks are checked before closing and again for a switch. Paused runs, unresolved or damaged ledgers, retained review approvals, active requests, report generation and active controllers can prevent a switch. The cockpit cannot observe every unsaved external document or another workstation. The explicit operator confirmation covers these.
+- Versions live in separate random directories under `~/.consoleiq-managed`. The installer authenticates a local copy against the original approved metadata and both lock digests. It checks free space, archive paths and member types. Each version has its own virtual environment and Node dependencies. Creating the environment at its permanent path avoids moving a virtual environment. The file inventory covers the extracted application. It excludes the generated dependency directories, which remain part of the trusted local installation.
+- The boot sequence keeps the scheduler and ordinary cockpit requests gated while the new process responds to a loopback health check with the expected version and a fresh challenge. The active and previous selections stay intact until final startup checks pass. An interrupted trial from an older launcher restores the one predecessor it recorded. The launcher writes selection changes via a flushed temporary file and atomic replacement. A failed candidate cannot authorize its own retry. If both the candidate and current version fail to start, the launcher can check the retained predecessor once. See [Stage 10 recovery checks](INSTALL_RECOVERY.md). There is no automatic restart after a failure during active customer work.
+- No old installation is deleted during a successful switch. Incomplete or obsolete version directories can consume disk space. Leave them untouched until an administrator verifies that they are outside the active and recovery selections. A corrupt selection file, missing fallback or unusable data directory requires administrator review. Do not delete controller locks, modify ledgers or lower trusted build numbers.
+
+## Qualification
+
+Run `tests/test_managed_restart.py` with pytest, cryptography and Playwright. For the full browser exercise set `CONSOLEIQ_TEST_UPGRADE=1`, `CHROME_PATH`, `UV_CACHE_DIR` and `NPM_CONFIG_CACHE` to approved local resources. Use the signed fictional fixture only. The exercise provisions build 1, blocks a dirty page, approves build 2, deliberately fails build 3 at start, confirms recovery to build 2, cancels the next request and damages a disposable installed file to verify fallback to build 1. It compares profile, preference, run and both legacy manifest sentinels.
+
+Linux uses a test-only repack of the login-free Python tree. Windows uses the Windows package and a temporary headless Chromium. The interactive guided browser controller still requires POSIX profile locking. Passing a Windows upgrade does not qualify browser writes. Native macOS, corporate sync behavior, actual enterprise dependencies, signing-key distribution, OS power-loss recovery and live authentication remain separate qualification gates. This work does not authorize rollout.

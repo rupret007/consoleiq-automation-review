@@ -11179,8 +11179,227 @@
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 const GUIDE = { epoch: 0, session: "", busy: false, modes: [], folder: "" };
+function lockGuideSelection(locked) {
+  document.querySelectorAll("#guide-panel :is(button,select,input)").forEach(control=>{
+    if(!control.closest("#guide-turn")) control.disabled=locked || RUNS.loading;
+  });
+}
+let historyEpoch=0, historyTimeout;
+let discardMilestoneHistory=null;
+function clearHistoryResults(){
+  discardMilestoneHistory?.();
+  ++historyEpoch;
+  clearTimeout(historyTimeout);
+  document.getElementById("history-live")?.replaceChildren();
+  document.getElementById("history-result")?.replaceChildren();
+}
+function clearHistoryReview(){
+  clearHistoryResults();
+  const historyInput=document.getElementById("history-name");
+  if(historyInput) historyInput.value="";
+}
+function armHistoryExpiry(){
+  const turn=historyEpoch;
+  clearTimeout(historyTimeout);
+  historyTimeout=setTimeout(()=>{
+    if(turn===historyEpoch) clearHistoryReview();
+  },300000);
+}
 function guideEnd() {
+  clearHistoryReview();
+  lockGuideSelection(false);
   GUIDE.decision=null;
   ++GUIDE.epoch;
   const session = GUIDE.session;
@@ -11237,17 +11456,154 @@ function planEditor(box, r) {
   }
   form.append(info);
   for (const w of m.warnings) form.append(el("p","muted",w));
-  const selected=m.touches.map(t=>check([t.date,t.title,t.summary,t.next_step,t.next_step_owner,t.next_step_due].filter(Boolean).join(" · "),saved.include?.includes(t.id)));
+  const queue=el("section","milestone-queue");
+  queue.append(el("h4","","Suggested milestones"),
+    el("p","muted","Review each group for a customer outcome. Leave routine contacts unselected. Combine related work or uncheck individual sources below. Compare owners and dates before drafting."));
+  for (const prior of m.checked_plans) queue.append(el("p","","Checked earlier · "+prior.title+" · "+prior.sources.length+" sources"));
+  const count=el("p","muted","");
+  count.setAttribute("role","status");
+  const panels=[];
+  const demo=r.mode==="rehearsal";
+  const history=el("div","milestone-context");
+  const status=el("p","muted","Optional · Compare prior cases with this draft. Nothing is copied into the plan.");
+  status.setAttribute("role","status");
+  const confirm=el("input","");
+  if(!demo){
+    const label=el("label","","Type "+r.account+" for a separate history read");
+    confirm.autocomplete="off";
+    label.append(confirm); history.append(label);
+  }
+  const load=button(demo?"Compare fictional case history":"Compare approved case history",readHistory);
+  const clear=button("Clear history",()=>resetHistory());
+  clear.hidden=true;
+  load.disabled=!demo;
+  history.append(load,clear,status); queue.append(history);
+  const subset=el("div","selection-history");
+  let snapshot=null, generation=0, expiry, waiting=false;
+  function resetHistory(message="History cleared. Read again to compare."){
+    generation++; clearTimeout(expiry);
+    if(snapshot || waiting) reviewed.checked=false;
+    waiting=false; snapshot=null; confirm.value=""; confirm.disabled=false;
+    clear.hidden=true; load.disabled=!demo;
+    status.textContent=message;
+    for(const panel of panels) panel.node.replaceChildren();
+    subset.replaceChildren();
+  }
+  discardMilestoneHistory=()=>{if(waiting || snapshot) resetHistory(); else confirm.value=""; load.disabled=!demo;};
+  confirm.oninput=()=>{load.disabled=waiting || !!snapshot || confirm.value!==r.account;};
+  function showHistory(node,ids,title){
+    node.replaceChildren();
+    if(!snapshot || !ids.size) return;
+    const details=el("details","");
+    if(!snapshot.referenced.some(id=>ids.has(id))){
+      node.append(el("p","muted",title+" · No clear SR or defect reference to compare."));
+      return;
+    }
+    const hits=snapshot.matches.filter(hit=>Object.values(hit.reasons).some(keys=>keys.some(k=>ids.has(k))));
+    if(!hits.length){
+      node.append(el("p","muted",title+" · No exact match in available observations. Coverage may be incomplete."));
+      return;
+    }
+    const cases=new Set(hits.map(h=>h.sr));
+    details.append(el("summary","",title+" · "+cases.size+(cases.size===1?" match":" matches")+(hits.some(h=>h.different)?" · Sources differ":"")));
+    for(const hit of hits.slice(0,12)){
+      const o=hit.observation;
+      const why=Object.keys(hit.reasons).filter(key=>hit.reasons[key].some(k=>ids.has(k)));
+      details.append(el("strong","",why.join(" · ")+(why.includes("SR "+hit.sr)?"":" · SR "+hit.sr)),
+        el("p","muted",o.source+" ["+o.reference+"] · Observed "+o.date+" · Then "+(o.status||"unknown")),
+        el("p","",o.problem||"Summary unavailable"));
+      if(o.impact) details.append(el("p","","Reported impact · "+o.impact));
+      if(o.resolution) details.append(el("p","","Prior resolution · "+o.resolution));
+    }
+    if(hits.length>12) details.append(el("p","muted","Showing 12 of "+hits.length+" observations. Review full history separately."));
+    node.append(details);
+  }
+  async function readHistory(){
+    if(waiting || load.disabled || document.hidden) return;
+    const token=++generation, started=Date.now();
+    waiting=true; load.disabled=true; clear.hidden=false; confirm.value=""; confirm.disabled=true;
+    reviewed.checked=false;
+    status.textContent="Reading dated observations…";
+    try {
+      const data=await apiPost("/api/history/milestones",{session:r.session,approval:r.approval,confirm_name:r.account});
+      if(token!==generation || !queue.isConnected || document.hidden) return;
+      const ms=data.seconds*1000-(Date.now()-started);
+      if(!data.ok || data.fictional!==demo || !(ms>0)) throw new Error();
+      waiting=false; snapshot=data; reviewed.checked=false;
+      status.textContent=(demo?"Fictional history":"Internal history")+" · "+Object.entries(data.sources).map(([key,date])=>
+        key+" "+(data.disabled.includes(key)?"disabled":date+(data.stale.includes(key)?" (over 30 days old)":""))).join(" · ")+
+        ". Dates above refer to snapshots. Verify current status in CSConsole. Defect mentions alone cannot establish a common cause.";
+      for(const panel of panels) showHistory(panel.node,panel.ids,"Prior cases");
+      update();
+      expiry=setTimeout(()=>resetHistory("History expired. Restart the review."),ms);
+    } catch {
+      if(token===generation) resetHistory("History unavailable. Check the approved mapping, owner and draft expiry. Case coverage is unknown.");
+    }
+  }
+  const sourcesById=new Map(m.touches.map(t=>[t.id,t]));
+  const blocked=new Set();
+  for (const group of m.groups) {
+    const card=el("div","draft-action");
+    card.append(el("strong","",group.title),el("p","muted",[group.reason,group.ids.length+(group.ids.length===1?" activity":" activities"),...group.channels].join(" · ")));
+    const ids=new Set(group.ids);
+    const steps=new Map();
+    for(const id of ids){
+      const t=sourcesById.get(id);
+      if(!t?.next_step?.trim()) continue;
+      const key=JSON.stringify([t.next_step,t.next_step_owner,t.next_step_due]);
+      const step=steps.get(key)||{source:t,count:0};
+      step.count++;
+      steps.set(key,step);
+    }
+    if(steps.size){
+      const list=el("ul","source-followups");
+      for(const {source:t,count:n} of steps.values()){
+        const parts=[t.next_step,t.next_step_owner?"Owner: "+t.next_step_owner:"Owner unstated",
+          t.next_step_due?"Due: "+t.next_step_due:"Due date unstated"];
+        if(n>1) parts.push(n+" sources");
+        list.append(el("li","",parts.join(" · ")));
+      }
+      card.append(el("strong","",steps.size>1?"Compare reported next steps":"Reported next step"),list);
+    }
+    const node=el("div","prior-cases");
+    panels.push({node,ids}); card.append(node);
+    const choose=merge=>{
+      selected.forEach((c,i)=>c.checked=ids.has(m.touches[i].id)||(merge&&c.checked));
+      reviewed.checked=false;
+      update();
+    };
+    if (group.matches.length) {
+      group.ids.forEach(id=>blocked.add(id));
+      card.append(el("p","","Possible existing plan · "+group.matches.join(" / ")+". Check the current record by ID in CSConsole before reviewing an update separately."));
+    } else {
+      const buttons=el("div","runs-toolbar");
+      buttons.append(button("Select group",()=>choose(false)),button("Add to selection",()=>choose(true)));
+      card.append(buttons);
+    }
+    queue.append(card);
+  }
+  form.append(queue,count,subset);
+  const selected=m.touches.map(t=>check([t.date,t.channel,t.source_ref,t.title,t.summary,t.next_step,t.next_step_owner,t.next_step_due].filter(Boolean).join(" · "),saved.include?.includes(t.id)));
   const chosen=()=>m.touches.filter((t,i)=>selected[i].checked);
   const exclude=field(form,"Reason for setting the other interactions aside",saved.exclusion);
+  let drafted=saved.include?JSON.stringify(saved.include):null;
+  const selectionKey=()=>JSON.stringify(chosen().map(t=>t.id));
   const update=()=>{
+    showHistory(subset,new Set(chosen().map(t=>t.id)),"Selected history");
+    count.textContent=chosen().length+" of "+m.touches.length+" sources selected for one plan";
+    if(drafted!==null && drafted!==selectionKey())
+      count.textContent+=" · Sources changed. Draft again before reviewing.";
     exclude.required=chosen().length!==m.touches.length;
     exclude.parentElement.hidden=!exclude.required;
-    selected[0].setCustomValidity(chosen().length?"":"Choose at least one interaction.");
+    selected.find(c=>!c.disabled)?.setCustomValidity(chosen().length?"":"Choose at least one interaction.");
   };
-  selected.forEach(input=>input.onchange=update); update();
+  selected.forEach((input,i)=>{
+    input.disabled=blocked.has(m.touches[i].id);
+    input.onchange=()=>{reviewed.checked=false;update();};
+  });
+  update();
   form.append(el("h4","","2 · Draft one plan"),
-    el("p","muted","Draft from the first selected summary and up to five distinct next steps. Review dates, ownership and wording. All actions use the Cisco owner below."));
+    el("p","muted","Group related activity into one milestone. Review the suggested summary, owner and dates. The evidence stays in this run."));
   const fields={}, g=grid();
   for (const [key,label,options] of [
     ["owner","Cisco owner"],["target_date","Target date"],["product","Owned product",m.products],
@@ -11263,32 +11619,53 @@ function planEditor(box, r) {
     const row=grid();
     row.classList.add("draft-action");
     const data={action:field(row,"Action (80 characters)",item.action),due_date:field(row,"Due date",item.due_date,"date"),notes:field(row,"Notes (optional)",item.notes)};
+    if(item.sourceOwner) row.append(el("p","muted","Source owner · "+item.sourceOwner+" · review only"));
     data.notes.required=false;
     data.action.maxLength=80;
     actions.push(data);
     row.append(button("Remove action",()=>{actions.splice(actions.indexOf(data),1); row.remove();add.disabled=false;}));
     children.append(row); add.disabled=actions.length>=5;
   }
+  const guidance=el("p","muted","");
+  guidance.setAttribute("role","status");
   const suggest=button("Draft from selection",()=>{
     const rows=chosen();
-    if (!rows.length) {selected[0].reportValidity();return;}
+    if (!rows.length) {selected.find(c=>!c.disabled)?.reportValidity();return;}
     if ((fields.plan_name.value||fields.description.value||actions.some(a=>Object.values(a).some(v=>v.value))) &&
         !window.confirm("Replace the title, summary, target date and action rows with suggestions?")) return;
+    drafted=selectionKey();
+    reviewed.checked=false;
+    update();
     fields.plan_name.value=rows[0].title;
-    fields.description.value=rows[0].summary;
+    const summaries=[...new Set(rows.map(t=>t.summary.trim()).filter(Boolean))];
+    fields.description.value=summaries.join(" ");
+    const notes=[rows.length+" interactions included."];
+    if(fields.description.value.length>255) notes.push("Shorten the combined summary to 255 characters. No evidence was cut.");
+
+    notes.push("The Cisco owner is accountable for all actions. Check each source owner before staging.");
     actions.length=0;children.replaceChildren();
     const names=new Set();
     for (const t of rows) {
-      if (t.next_step && !names.has(t.next_step) && actions.length<5) {
-        names.add(t.next_step);
-        addRow({action:t.next_step,due_date:t.next_step_due});
-      }
+      if (!t.next_step) continue;
+      const key=JSON.stringify([t.next_step,t.next_step_owner,t.next_step_due]);
+      if (names.has(key)) continue;
+      names.add(key);
+      if(actions.length<5) addRow({action:t.next_step,due_date:t.next_step_due,
+        sourceOwner:t.next_step_owner});
     }
+    if(names.size>5) notes.push("Only five actions fit. Review the remaining steps separately.");
+    if(names.size>new Set(rows.map(t=>t.next_step).filter(Boolean)).size)
+      notes.push("Repeated action wording has different owners or dates. Review each occurrence.");
+    guidance.textContent=notes.join(" ");
     fields.target_date.value=actions.map(a=>a.due_date.value).sort().pop()||"";
     if (!actions.length) addRow({});
   });
   suggest.id="draft-suggest";
-  form.append(suggest);
+  if(selected.every(c=>c.disabled)){
+    form.append(el("p","","All remaining sources may match existing plans. Stop and release, then review those plans."));
+    return ()=>null;
+  }
+  form.append(suggest,guidance);
   fields.plan_name=field(form,"Plan name (80 characters)",saved.plan_name);
   fields.plan_name.maxLength=80;
   fields.description=field(form,"Description (255 characters)",saved.description);
@@ -11301,7 +11678,13 @@ function planEditor(box, r) {
   const reviewed=check("I checked coverage, existing records, ownership and exclusions. These actions belong in one plan.");
   reviewed.required=true;
   return ()=>{
+    if(waiting){status.textContent="Wait for history or clear it before continuing.";return null;}
     if (!form.reportValidity()) return null;
+    if(drafted!==null && drafted!==selectionKey()) {
+      suggest.focus();
+      runsNote("guide-status","Selection changed. Draft from selection again and check the new wording.","error-text");
+      return null;
+    }
     if (!actions.length) {runsNote("guide-status","Add at least one action.","error-text");return null;}
     const values=obj=>Object.fromEntries(Object.entries(obj).map(([k,node])=>[k,node.value]));
     return {...values(fields),items:actions.map(values),include:chosen().map(t=>t.id),exclusion:exclude.value,
@@ -11388,6 +11771,25 @@ function recordEditor(box,r) {
   box.append(form);
   if (r.feedback) form.append(el("p","error-text",r.feedback));
   const sources=el("details","");
+  const history=el("details","");
+  history.append(el("summary","",m.touches.length+" customer interactions · "+m.window.start+" to "+m.window.end));
+  for(const touch of m.touches) {
+    const entry=el("article","draft-action");
+    entry.append(el("strong","",[touch.date,touch.channel,touch.source_ref,touch.title].filter(Boolean).join(" · ")),el("p","",touch.summary));
+    if(touch.next_step) entry.append(el("p","muted",[touch.next_step,touch.next_step_owner,touch.next_step_due].filter(Boolean).join(" · ")));
+    history.append(entry);
+  }
+  history.open=op==="pulse";
+  form.append(history);
+  if(op==="pulse") form.append(el("p","muted","You choose the rating. Compare customer feedback with your own observations. Check the original source before quoting anyone."));
+  if(op==="barrier" || op==="resolve") {
+    const decisions=el("details","");
+    decisions.append(el("summary","","Existing coverage and exclusions"));
+    for(const c of m.candidates.filter(c=>c.already_covered || c.existing_barrier_id))
+      decisions.append(el("p","","Already tracked · "+c.title+" · "+c.existing_barrier_id));
+    for(const row of m.excluded_issues||[]) decisions.append(el("p","",[row.sr_number,row.reason_excluded].filter(Boolean).join(" · ")));
+    if(decisions.childElementCount>1) form.append(decisions);
+  }
   sources.append(el("summary","","Review evidence and existing records"),el("pre","",JSON.stringify({cases:m.cases,touches:m.touches,warnings:m.warnings,...m.existing},null,2)));
   form.append(sources,grid);
   function input(key,label,choices=null,type="text",value="") {
@@ -11417,7 +11819,28 @@ function recordEditor(box,r) {
     check("supersede","Supersede a prior pulse for this product and period");
     check("permanent","I understand this submission is permanent");
   } else if(op==="barrier") {
-    input("candidate","Uncovered issue",m.candidates.filter(c=>!c.already_covered));
+    const candidates=m.candidates.filter(c=>!c.already_covered && !c.existing_barrier_id);
+    const candidate=input("candidate","Uncovered issue",candidates);
+    const impact=el("article","draft-action");
+    impact.id="record-impact";
+    form.insertBefore(impact,grid);
+    function showImpact() {
+      const c=candidates.find(row=>row.id===candidate.value);
+      impact.replaceChildren();
+      if(!c) {
+        impact.append(el("p","",candidates.length?"Choose a candidate to inspect the customer impact.":"No uncovered issue found. Review existing barriers and exclusions, then stop this run."));
+        return;
+      }
+      impact.append(el("strong","",c.blocked_capability||c.title),el("p","",c.operational_evidence||"Confirm the impact against the original sources."),
+        el("p","muted","Linked cases · "+c.linked_sr_numbers.join(", ")));
+    }
+    candidate.onchange=()=>{
+      fields.description.value="";
+      fields.blocked.checked=false;
+      for(const key of ["reason","severity","product"]) fields[key].value="";
+      showImpact();
+    };
+    showImpact();
     input("product","Owned product",m.products);
     input("severity","Severity",m.severities);
     input("reason","Barrier reason",m.reasons);
@@ -11506,12 +11929,16 @@ function recordEditor(box,r) {
 }
 async function guideStep(args) {
   if (GUIDE.busy) return;
+  discardMilestoneHistory?.();
+  discardMilestoneHistory=null;
   if (args.action === "start") {
     if (GUIDE.session) return;
     GUIDE.decision=null;
+    clearHistoryReview();
     GUIDE.folder = RUNS.current;
   }
   GUIDE.busy = true;
+  lockGuideSelection(true);
   const epoch = ++GUIDE.epoch;
   const box = document.getElementById("guide-turn");
   box.replaceChildren();
@@ -11524,9 +11951,20 @@ async function guideStep(args) {
       return;
     }
     GUIDE.busy = false;
-    if (r.terminal || r.phase==="staged") GUIDE.decision=null;
+    if (r.terminal || !r.ok) lockGuideSelection(false);
+    if (r.terminal || r.phase==="staged" || !r.ok) GUIDE.decision=null;
     GUIDE.session = r.terminal ? "" : (r.session || GUIDE.session);
+    if (r.terminal && r.report) {
+      runsNote("guide-status",r.message,r.ok?"muted":"error-text");
+      const copy=el("button","btn-secondary","Copy read check report");
+      copy.type="button";
+      copy.onclick=()=>copyText(copy,r.report,"Read check","Copied",()=>epoch===GUIDE.epoch);
+      box.append(el("pre","guide-report",r.report),copy,el("p","muted","No plan staged. This check cannot authorize a write."));
+      return;
+    }
+    if(r.preflight) box.append(el("strong","","Read only · MyAgent evidence and Customer Success Assistant account lookup. No records will change."));
     if (!r.ok) {
+      guideEnd();
       runsNote("guide-status", r.message || "Stopped. Verify the ledger before continuing.", "error-text");
       return;
     }
@@ -11536,13 +11974,23 @@ async function guideStep(args) {
       record_draft:[0,"Choose the record and review the evidence"],
       record_stage:[0,"Compare the changes before staging locally"],
       record_staged:[1,"Prepare a read-only check of the current record"],
+      paste_record_preflight:[1,"Review the read-only check before pasting"],
       record_preflight:[1,"Check for changes since your review"],
+      paste_record_request:[2,"Check the current values and the exact draft before pasting"],
       record_request:[2,"Send the request for an assistant preview"],
-      record_preview:[3,"Confirm only if the preview matches"],
+      record_preview:[3,"Review the preview before pasting the confirmation"],
+      record_send_confirmation:[3,"Send only if the preview still matches"],
+      paste_record_lookup:[4,"Review the verification lookup before pasting"],
       record_lookup:[4,"Read the saved record in a fresh conversation"],
       record_verify:[4,"Review the saved values before marking checked"],
       record_assist:[4,"Pause and inspect the record in CSConsole"]
     };
+    if (r.checked?.length) {
+      const history=el("section","draft-action");
+      history.append(el("strong","",r.checked.length+" earlier plan(s) verified · "+r.account));
+      for(const item of r.checked) history.append(el("p","",item.title+" · "+item.record_id));
+      box.append(history);
+    }
     const step=steps[r.phase];
     if (step) {
       const header=el("section","guide-progress");
@@ -11564,19 +12012,41 @@ async function guideStep(args) {
     if (r.queue?.length) {
       const queue = el("details","");
       queue.appendChild(el("summary","", "Run queue ("+r.queue.length+")"));
-      for (const row of r.queue) queue.appendChild(el("p","muted",row.id+" · "+row.state));
+      queue.open=r.queue.length>1;
+      for (const row of r.queue) {
+        const line=el("article","draft-action");
+        line.append(el("strong","",(row.title||row.id)+" · "+row.state));
+        if(row.title) line.append(el("p","",row.summary),el("p","muted",row.target_date+" · "+row.actions+" actions · "+row.id));
+        queue.append(line);
+      }
       box.appendChild(queue);
     }
+    if (r.pending_paste) {
+      box.append(el("p","section-kicker","Draft to paste after checks"),el("pre","",r.pending_paste),el("p","",r.paste_notice));
+    }
+    if (r.comparison?.kind==="pulse" && ["paste_record_request","record_request","record_preview","record_send_confirmation"].includes(r.phase))
+      box.append(el("strong","","Permanent Customer Pulse · Check the customer, product, quarter and rating before continuing."));
     if (r.comparison) compareRecord(box,JSON.stringify(r.comparison,null,2),r.phase==="record_verify");
     if (r.phase==="record_stage") compareRecord(box,r.detail);
-    else if (r.comparison && r.phase!=="record_preview") {
+    else if (r.comparison && !["record_preview","record_send_confirmation"].includes(r.phase)) {
       const source=el("details","");
       source.append(el("summary","","View full assistant reply"),el("pre","",r.detail));
       box.append(source);
     }
-    else if (r.detail) box.append(el("p","section-kicker",r.terminal || ["staged","stage_plan","baseline"].includes(r.phase) ? "Review notes" : "Assistant response · review as data"),el("pre",r.phase==="record_preview"?"guide-preview":"",r.detail));
-    const label = {record_assist:"Record finding locally",record_draft:"Review local change",record_stage:"Stage locally",record_staged:"Prepare fresh lookup",record_preflight:"Send read-only preflight",record_request:"Send change request",record_preview:"Confirm this change",record_lookup:"Send verification lookup",record_verify:"Accept lookup and check ledger",baseline:"Send read-only baseline request",draft:"Preview local command",stage_plan:"Stage locally only",staged:"Paste into assistant without sending",reauth:"Recheck signed-in tabs",evidence:"Send evidence request",request:"Send plan request",preview:"Confirm selected group",lookup:"Send read-only lookup",verify:"Accept lookup and update ledger",connect:"Continue to draft"};
-    if (["request","baseline","lookup","evidence","preview","stage_plan","record_stage","record_request","record_preflight","record_lookup","record_preview"].includes(r.phase)) box.append(el("p","section-kicker","Exact outgoing text"));
+    else if (r.detail) box.append(el("p","section-kicker",r.terminal || ["staged","stage_plan","baseline"].includes(r.phase) ? "Review notes" : "Assistant response · review as data"),el("pre",["record_preview","record_send_confirmation"].includes(r.phase)?"guide-preview":"",r.detail));
+    const label = {paste_evidence:"Paste evidence request",paste_baseline:"Paste account lookup",paste_lookup:"Paste verification lookup",record_assist:"Record finding locally",record_draft:"Review local change",record_stage:"Stage locally",record_staged:"Prepare fresh lookup",record_preflight:"Send read-only preflight",record_request:"Send change request",record_preview:"Paste confirmation without sending",record_send_confirmation:"Send confirmation to save this change",paste_record_preflight:"Paste read-only check",paste_record_request:"Paste change without sending",paste_record_lookup:"Paste verification lookup",record_lookup:"Send verification lookup",record_verify:"Accept lookup and check ledger",baseline:"Send read-only baseline request",draft:"Preview local command",stage_plan:"Stage locally only",staged:"Paste into assistant without sending",reauth:"Recheck signed-in tabs",evidence:"Send evidence request",request:"Send plan request",preview:"Confirm selected group",lookup:"Send read-only lookup",verify:"Accept lookup and update ledger",connect:"Continue to draft"};
+    if(r.preflight) label.connect="Check both tabs";
+    if(r.can_save_recovery) label.verify="Verify and finish";
+    if(r.parent_only) label.verify="Link parent only and stop";
+    if(r.mode==="reconcile" && !r.terminal && r.id?.startsWith("CockpitPlan@"))
+      box.append(el("strong","","Read-only recovery · Compare the account, plan and child actions. Never repeat the create."));
+    if(r.model?.groups) box.append(el("p","muted","Select a milestone for this plan. Nothing else is queued to send."));
+    if(r.phase==="preview") label.preview="Approve children and paste confirmation";
+    if(r.phase==="paste_request") label.paste_request="Paste plan without sending";
+    if(r.phase==="send_confirmation") label.send_confirmation="Send confirmation to save this plan";
+    if(r.phase?.startsWith("paste_") || r.phase==="record_preview") box.append(el("strong","","Review before paste · Sending requires a separate approval."));
+    if (r.pending_paste) label[r.phase] = "Check tabs and paste draft";
+    if (["request","baseline","lookup","evidence","preview","send_confirmation","stage_plan","record_stage","record_request","record_preflight","record_lookup","record_preview","record_send_confirmation"].includes(r.phase)) box.append(el("p","section-kicker","Exact outgoing text"));
     if(r.phase!=="record_assist" && r.phase!=="record_verify") box.append(el("pre","",r.text));
     box.closest("details").scrollIntoView({block:"nearest"});
     if (r.terminal) {
@@ -11584,13 +12054,6 @@ async function guideStep(args) {
       return;
     }
     const decision=r.phase==="record_assist"?inspectRecord(box,r):r.phase==="draft" ? planEditor(box,r) : r.phase==="record_draft"?recordEditor(box,r):null;
-    const nextPulse=el("input","");
-    if(r.next_pulse) {
-      const holder=el("label","guide-child");
-      nextPulse.type="checkbox";nextPulse.id="record-next";
-      holder.append(nextPulse,el("span","","After verification, draft a separate permanent Customer Pulse"));
-      box.append(holder);
-    }
     const controls = [];
     if (r.children.length) box.append(el("p","","Review each staged action. A dash in the preview means the date still needs verification. Decline the entire group if any action is wrong."));
     for (const child of r.children) {
@@ -11613,6 +12076,10 @@ async function guideStep(args) {
     const stop = el("button","btn-secondary","Stop and release");
     stop.type = "button";
     stop.onclick = guideEnd;
+    if (r.phase==="draft" && r.model.groups.every(g=>g.matches.length)) {
+      box.append(stop);
+      return;
+    }
     const update = () => {approve.disabled = name.value !== r.account || controls.some(c=>!c.checked);};
     name.oninput = update;
     controls.forEach(c=>c.onchange=update);
@@ -11625,7 +12092,7 @@ async function guideStep(args) {
         GUIDE.decision=data;
       }
       approve.disabled=true;
-      guideStep({action:"approve",session:r.session,approval:r.approval,account:name.value,children:controls.map((c,i)=>i+1),next_pulse:nextPulse.checked,decision:decision?GUIDE.decision:undefined});
+      guideStep({action:"approve",session:r.session,approval:r.approval,account:name.value,children:controls.map((c,i)=>i+1),decision:decision?GUIDE.decision:undefined});
     };
     const actions = el("div","runs-toolbar");
     if (r.phase==="stage_plan" || r.phase==="record_stage") {
@@ -11638,6 +12105,35 @@ async function guideStep(args) {
       edit.disabled=true;
       name.addEventListener("input",()=>{edit.disabled=approve.disabled;});
       actions.append(edit);
+    }
+    if (r.can_review_more || r.can_save_recovery) {
+      const more=el("button","btn-secondary","Verify and review remaining activity");
+      more.id="guide-review-more";more.type="button";more.disabled=true;
+      name.addEventListener("input",()=>{more.disabled=approve.disabled;});
+      more.onclick=()=>{
+        if (epoch!==GUIDE.epoch || GUIDE.folder!==RUNS.current || approve.disabled || more.disabled) return;
+        more.disabled=approve.disabled=true;
+        GUIDE.decision=null;
+        guideStep({action:"approve",session:r.session,approval:r.approval,account:name.value,children:[],review_more:true});
+      };
+      if(r.can_save_recovery) {
+        box.append(el("p","muted","Save a checkpoint to review remaining activities later. Finishing now closes this review without a checkpoint."));
+      } else {
+        box.append(el("p","muted","Verify this plan and review a fresh account lookup. You approve the paste and send separately."));
+        actions.append(more);
+      }
+      if(r.mode==="evidence" || r.can_save_recovery){
+        const pause=el("button","btn-secondary",r.can_save_recovery?"Verify and save remaining work":"Verify and pause");
+        pause.type="button";pause.id="guide-pause";pause.disabled=true;
+        name.addEventListener("input",()=>{pause.disabled=approve.disabled;});
+        pause.onclick=()=>{
+          if(epoch!==GUIDE.epoch||GUIDE.folder!==RUNS.current||approve.disabled||pause.disabled) return;
+          pause.disabled=more.disabled=approve.disabled=true;
+          GUIDE.decision=null;
+          guideStep({action:"approve",session:r.session,approval:r.approval,account:name.value,children:[],pause_after:true});
+        };
+        actions.append(pause);
+      }
     }
     actions.append(approve,stop);
     box.append(line,actions);
@@ -11655,6 +12151,123 @@ async function guideStep(args) {
 
 function wireGuide() {
   const panel = document.getElementById("guide-panel");
+  document.getElementById("open-guided-review").onclick=()=>{
+    setActiveTab("runs");
+    panel.open=true;
+    panel.querySelector("summary").focus();
+    panel.scrollIntoView({block:"start"});
+  };
+  document.getElementById("qa-history-open").onclick=()=>{
+    setActiveTab("runs");
+    panel.open=true;
+    const section=document.getElementById("history-section");
+    section.open=true;
+    section.querySelector("summary").focus();
+    section.scrollIntoView({block:"start"});
+  };
+  document.getElementById("history-example").onclick=async()=>{
+    clearHistoryReview();
+    const turn=historyEpoch;
+    const panel=document.getElementById("history-result");
+    panel.replaceChildren();
+    try {
+      const result=await apiPost("/api/runs/browser",{action:"history_example"});
+      if(!result.ok) throw new Error();
+      if(turn!==historyEpoch) return;
+      const data=result.example;
+      armHistoryExpiry();
+      panel.append(el("h3","","Fictional review · "+data.account),
+        el("p","","Snowflake read "+data.warehouse_as_of+" · Stored pulse "+data.pulse+" · Source refresh date unknown."),
+        el("p","","Existing plan · "+data.plans[0]));
+      mountHistoryChat(panel,data,turn,true);
+      for(const item of data.cases){
+        const card=el("article","draft-action");
+        card.append(el("strong","","Historical case "+item.sr+" · "+item.observations[0].problem));
+        for(const row of item.observations)
+          card.append(el("p","",[row.source+" ["+row.reference+"]",row.date,row.status,row.impact,row.resolution].filter(Boolean).join(" · ")));
+        if(item.review_differences) card.append(el("strong","","Reports differ. Check the dates and current status."));
+        panel.append(card);
+      }
+      panel.append(el("p","muted","Review the existing plan before creating another. A prior fix does not change today’s pulse. No live sources queried."));
+    } catch {
+      if(turn===historyEpoch) panel.replaceChildren(el("p","error-text","Fictional example unavailable."));
+    }
+  };
+  window.addEventListener("pagehide",clearHistoryReview);
+  const historyName=document.getElementById("history-name");
+  const historyPanel=document.getElementById("history-live");
+  // Editing or reading the typed account keeps the field, never the prior report.
+  function beginHistoryInput(){
+    clearHistoryResults();
+    if(historyName.value) armHistoryExpiry();
+  }
+  historyName.oninput=beginHistoryInput;
+  document.addEventListener("visibilitychange",()=>{if(document.hidden) clearHistoryReview();});
+  document.getElementById("history-clear").onclick=clearHistoryReview;
+  historyPanel.closest("details").addEventListener("toggle",event=>{
+    if(!event.target.open) clearHistoryReview();
+  });
+  document.getElementById("history-read").onclick=async()=>{
+    beginHistoryInput();
+    const name=historyName.value;
+    if(!name.trim()) {historyPanel.textContent="Enter the exact account name first.";return;}
+    const turn=historyEpoch;
+    historyPanel.textContent="Checking scope and reading approved sources…";
+    try {
+      const result=await apiPost("/api/history/review",{confirm_name:name});
+      if(turn!==historyEpoch) return;
+      if(historyName.value!==name || document.hidden || !historyPanel.closest("details").open){
+        clearHistoryReview();
+        return;
+      }
+      if(!result.ok || result.review.account!==name) throw new Error();
+      const r=result.review;
+      armHistoryExpiry();
+      historyPanel.replaceChildren(el("h3","","Internal history · "+r.account),
+        el("p","muted","Approved snapshots at read time. Questions search this loaded review only."),
+        el("p","","Snowflake read "+r.warehouse_as_of+" · Stored pulse "+(r.pulse||"unknown")+" · Source refresh date unknown."),
+        el("p","","Open plans · "+(r.plans.join(" / ")||"Unknown")),
+        el("p","","Open barriers · "+(r.barriers.join(" / ")||"None returned")));
+      for(const [provider,asOf] of Object.entries(r.sources)){
+        const state=r.disabled.includes(provider)?"Disabled":asOf+(r.stale.includes(provider)?" · Over 30 days old":"");
+        historyPanel.append(el("p","",provider+" · "+state));
+      }
+      historyPanel.append(el("p","muted","This view clears after five minutes. Dates show snapshot and index observations. Verify current status separately. Missing coverage does not mean zero cases."));
+      mountHistoryChat(historyPanel,r,turn,false);
+      for(const row of r.cases){
+        const group=el("details","");
+        group.append(el("summary","","SR "+row.sr+(row.review_differences?" · Review differences":"")));
+        for(const o of row.observations)
+          group.append(el("p","",[o.source+" ["+o.reference+"]",o.date,o.status||"Status unknown",o.problem||"Summary unavailable"].join(" · ")));
+        historyPanel.append(group);
+      }
+    } catch {
+      if(turn===historyEpoch) historyPanel.textContent="History unavailable. Check the approved mapping, account, sign-in and warehouse coverage.";
+    }
+  };
+  document.getElementById("source-status").onclick=async(event)=>{
+    const button=event.currentTarget;
+    const region=document.getElementById("source-result");
+    const work=document.getElementById("history-work");
+    // A file check is a new preflight, never an update to the approved review.
+    if(historyName.value || historyPanel.hasChildNodes()) clearHistoryReview();
+    work.hidden=true;
+    button.disabled=true;
+    region.textContent="Checking installation folders…";
+    try {
+      const result=await apiPost("/api/runs/browser",{action:"source_status"});
+      if(!result.ok) throw new Error();
+      const heading=el("strong","","ConsoleIQ v"+result.version+" · Installation folders · Checked "+new Date().toLocaleTimeString());
+      const list=el("ul","");
+      list.append(el("li","","Snowflake reader · "+result.snowflake_reader+" · Connection untested"));
+      for(const [name,status] of Object.entries(result.sources))
+        list.append(el("li","",name+" · "+status));
+      region.replaceChildren(heading,list,el("p","muted","File presence only. Approved snapshots may be in different folders. No case data was read."));
+      work.hidden=result.history_configured!==true;
+    } catch {
+      region.replaceChildren(el("p","error-text","File check unavailable. Check local files again before reading account history."));
+    } finally { button.disabled=false; }
+  };
   document.getElementById("record-ready").onclick=async()=>{
     const region=document.getElementById("record-checks");
     region.replaceChildren();
@@ -11664,7 +12277,11 @@ function wireGuide() {
       region.append(el("strong","","Startup mode · "+status.mode));
       const list=el("ul","");
       for(const [label,passed] of Object.entries(status.checks)) list.append(el("li","",label+" · "+(passed?"Pass":"Check setup")));
-      region.append(list,el("p","muted","Local requirements only. Run a fictional rehearsal to test browser control. Sign-in and service compatibility remain unverified."));
+      region.append(list,
+        el("p","muted",status.runtime),
+        el("p","muted",status.browser_hint),
+        el("p","muted","Optional Snowflake reader · "+status.optional_reader+". This reader is separate from browser rehearsal."),
+        el("p","muted",status.scope+" Run a fictional rehearsal to test browser control."));
     } catch { region.append(el("p","error-text","Local check unavailable. Check the browser kit installation and controller.")); }
   };
   for(const [id,mode] of [["record-demo","rehearsal"],["record-work","evidence"]]) {
@@ -11672,6 +12289,9 @@ function wireGuide() {
       start:document.getElementById("guide-start").value,end:document.getElementById("guide-end").value});
   }
   document.getElementById("guide-demo").onclick=()=>guideStep({action:"start",mode:"rehearsal"});
+  document.getElementById("guide-check-demo").onclick=()=>guideStep({action:"start",mode:"rehearsal",preflight:true});
+  document.getElementById("guide-check").onclick=()=>guideStep({action:"start",mode:"evidence",preflight:true,
+    start:document.getElementById("guide-start").value,end:document.getElementById("guide-end").value});
   document.getElementById("guide-compose").onclick=()=>guideStep({action:"start",mode:"rehearsal",compose:true});
   document.getElementById("guide-build").onclick=()=>guideStep({action:"start",mode:"evidence",compose:true,
     start:document.getElementById("guide-start").value,end:document.getElementById("guide-end").value});
@@ -16445,31 +17065,125 @@ function wireGuide() {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
       <details id="guide-panel" class="qa-card">
         <summary><strong>Guided browser review</strong> · Playwright MCP</summary>
-        <p class="muted">Rehearse one plan with fictional data in a temporary browser. Each step needs a new approval. Sessions expire after five minutes of inactivity.</p>
+        <p class="muted">Choose one workflow. MyAgent gathers evidence. Circuit’s Customer Success Assistant handles the supervised change. Rehearsal uses a fictional customer and sample dates. Every send requires your approval. Idle sessions expire in five minutes.</p>
         <button type="button" id="record-ready" class="btn-secondary btn-sm">Check local browser setup</button>
         <div id="record-checks" role="status"></div>
+        <details id="history-section">
+          <summary>Local case history and app version</summary>
+          <p class="muted">Check for the Snowflake reader and encrypted AdoptIQ and TACTrack files. No sign-in or database query. Rechecking clears the account history view and typed name.</p>
+          <button type="button" id="source-status" class="btn-secondary btn-sm">Check local files and version</button>
+          <button type="button" data-local-health hidden class="btn-secondary btn-sm">Workstation health</button>
+          <div id="source-result" role="status"></div>
+          <div id="history-work" hidden>
+            <p>Internal review only. Read the configured account from Snowflake and approved historical snapshots. No CRM changes.</p>
+            <label>Type the approved account name <input id="history-name" autocomplete="off"></label>
+            <button type="button" id="history-read" class="btn-secondary btn-sm">Read account history</button>
+            <button type="button" id="history-clear" class="btn-secondary btn-sm">Clear history view</button>
+            <div id="history-live" role="status"></div>
+          </div>
+          <button type="button" id="history-example" class="btn-secondary btn-sm">View fictional three-source review</button>
+          <div id="history-result" role="status"></div>
+        </details>
+        <button type="button" id="guide-check-demo" class="btn-secondary btn-sm">Rehearse both reads with fictional data</button>
         <button type="button" id="guide-demo" class="btn-secondary btn-sm">Start fictional rehearsal</button>
         <button type="button" id="guide-compose" class="btn-primary btn-sm">Build a fictional plan from evidence</button>
-        <p class="muted">Choose interactions, draft actions and stage one plan locally. Review each browser send separately.</p>
+        <p class="muted">Review one customer at a time. After checking a plan, choose whether to refresh the account and review remaining activity. Each browser step needs your approval.</p>
         <label>Record operation
           <select id="record-operation">
             <option value="plan_update">Update, complete or cancel Action Plan</option>
             <option value="item_update">Update or complete Action Item</option>
+            <option value="pulse">Submit Customer Pulse</option>
             <option value="barrier">Create adoption barrier</option>
             <option value="resolve">Resolve barrier after production acceptance</option>
           </select>
         </label>
         <label><input type="checkbox" id="record-drill"> Rehearse an incomplete lookup after saving</label>
         <button type="button" id="record-demo" class="btn-primary btn-sm">Rehearse record change</button>
-        <p class="muted">Draft a permanent Customer Pulse after verifying a plan update or new barrier, or from checked work in the sandbox ledger.</p>
+        <p class="muted">One account and one record type per run. Start a new run for Customer Pulse. Review customer feedback before choosing a rating.</p>
         <div id="guide-work" hidden>
           <button type="button" id="record-work" class="btn-secondary btn-sm">Collect sandbox evidence for selected change</button>
           <p>Work sandbox only. Select an eligible ledger entry below or request evidence in a new sandbox run.</p>
           <div class="runs-toolbar">
             <label>Start <input type="date" id="guide-start"></label>
             <label>End <input type="date" id="guide-end"></label>
+            <button type="button" class="btn-secondary btn-sm" id="guide-check">Check both assistants · Read only</button>
             <button type="button" class="btn-secondary btn-sm" id="guide-read">Evidence only</button>
             <button type="button" class="btn-primary btn-sm" id="guide-build">Collect evidence and build a plan</button>
           </div>
@@ -16477,6 +17191,118 @@ function wireGuide() {
         <p id="guide-status" role="status" class="muted"></p>
         <div id="guide-turn"></div>
       </details>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -17154,8 +17980,10 @@ function wireGuide() {
                     from scripts.guided_browser import Host
                     with self.server._browser_lock:
                         if self.server._browser_host is None:
-                            self.server._browser_host = Host("standalone_cockpit")
+                            self.server._browser_host = Host("standalone_cockpit", startup_mode=self.server._browser_mode)
                     result=self.server._browser_host.handle(body)
+                    if body.get("action")=="source_status" and result.get("ok"):
+                        result["history_configured"]=self.server.demo_context is None and all(self.server._history_config)
                 except (ImportError, OSError, RuntimeError, ValueError):
                     result={"ok":False,"message":"Install the browser kit on a supported workstation. Manual review remains available."}
                 self._send_json(200,result)

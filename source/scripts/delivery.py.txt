@@ -1,0 +1,265 @@
+"""Trusted release-owner commands. Never import from the kit being reviewed."""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import stat
+import tempfile
+import unicodedata
+from pathlib import Path
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from csconsole_myagent import managed as m
+from csconsole_myagent import release_check as rc
+from csconsole_myagent.release_check import require
+from scripts import build_portable, portable_start
+
+DOMAIN = b"ConsoleIQ offline delivery v1\x00"
+REQUEST = "signing-request.bin"
+SIGNATURE = "delivery.sig"
+
+
+def load(path, maximum=32768):
+    with rc._file(path, maximum) as f:
+        return f.read()
+
+
+def tree(root):
+    """Include directory names and executable bits. Reject aliases and special files."""
+    entries = {}
+    aliases = set()
+
+    def fail(error):
+        raise error
+
+    rc._plain(root, True)
+    for directory, dirs, names in os.walk(root, onerror=fail):
+        for name in dirs + names:
+            path = Path(directory) / name
+            key = path.relative_to(root).as_posix()
+            require(
+                name.casefold()
+                not in {
+                    ".env",
+                    "_bundled_secrets.py",
+                    "cs_key.enc",
+                    "browser-profile",
+                    "runs",
+                    "corpus.db.enc",
+                    "ledger.json",
+                    "evidence.json",
+                }
+            )
+            normalized = unicodedata.normalize("NFC", key).casefold()
+            require(
+                normalized not in aliases
+                and ":" not in name
+                and "\\" not in name
+                and name.rstrip(" .") == name,
+                "alias",
+            )
+            aliases.add(normalized)
+            info = rc._plain(path, name in dirs)
+            require(
+                not info.st_mode & (stat.S_ISUID | stat.S_ISGID)
+                if name in names
+                else True,
+                "mode",
+            )
+            if name in dirs:
+                entries[key] = None
+            else:
+                with path.open("rb") as f:
+                    require(os.path.samestat(info, os.fstat(f.fileno())))
+                    digest = hashlib.file_digest(f, "sha256").hexdigest()
+                entries[key] = [digest, info.st_mode & 0o111]
+    return rc.digest(rc.canonical(entries))
+
+
+class Delivery:
+    def __init__(self, app_key, delivery_key, channel, sequence):
+        require(
+            len(app_key) == len(delivery_key) == 32 and app_key != delivery_key, "keys"
+        )
+        require(channel in ("preview", "stable") and 0 < sequence < 2**63, "scope")
+        self.app_key, self.delivery_key = app_key, delivery_key
+        self.scope = dict(rc.ReleaseCheck().scope, channel=channel)
+        self.sequence = sequence
+        self.slot = (
+            Path("ConsoleIQ") / channel / f"{self.scope['system']}-{self.scope['arch']}"
+        )
+
+    def application(self, folder):
+        metadata = rc._verify(load(folder / "latest.json"), self.app_key)
+        identity = rc._validate(metadata, self.scope, self.app_key, rc._today())
+        require(
+            rc._version(metadata["version"]) >= rc._version(rc.__version__), "rollback"
+        )
+        archive = folder / f"ConsoleIQ-{metadata['build']}.zip"
+        with rc._file(archive, rc.MAX_ZIP) as stream:
+            require(
+                rc.artifact(stream) == (metadata["size"], metadata["sha256"]),
+                "application",
+            )
+            require(
+                rc.inspect_zip(stream, self.scope["system"], metadata["version"])
+                == metadata["locks"],
+                "locks",
+            )
+        return metadata, identity, archive
+
+    def request(self, kit):
+        folder = kit / "releases" / self.slot
+        app, identity, archive = self.application(folder)
+        require(set(folder.iterdir()) == {archive, folder / "latest.json"})
+        payload = kit / "payload"
+        config = json.loads(load(payload / "kit.json"), object_pairs_hook=rc._unique)
+        require(
+            config["public_key"] == self.app_key.hex()
+            and config["channel"] == self.scope["channel"]
+            and config["locks"] == app["locks"],
+            "binding",
+        )
+        require(
+            load(kit / "payload.sha256", 128).decode()
+            == portable_start.fingerprint(payload),
+            "payload",
+        )
+        require(
+            m._python(payload / "runtime").is_file() and (kit / "start.py").is_file()
+        )
+        require(
+            (
+                kit / ("ConsoleIQ.cmd" if os.name == "nt" else "ConsoleIQ.command")
+            ).is_file()
+        )
+        return DOMAIN + rc.canonical(
+            {
+                **self.scope,
+                "sequence": self.sequence,
+                "delivery_key": rc.digest(self.delivery_key),
+                "app_key": app["key_id"],
+                "build": app["build"],
+                "version": app["version"],
+                "expires": app["expires"],
+                "identity": identity,
+                "tree": tree(kit),
+            }
+        )
+
+    def prepare(self, output, python_root, feed):
+        require(not os.path.lexists(output), "exists")
+        source = feed / self.slot
+        _, _, archive = self.application(source)
+        with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+            package = Path(temp) / "package"
+            kit = package / "kit"
+            package.mkdir()
+            build_portable.build(
+                kit, python_root, self.app_key.hex(), self.scope["channel"]
+            )
+            target = kit / "releases" / self.slot
+            target.mkdir(parents=True)
+            for path in (archive, source / "latest.json"):
+                shutil.copyfile(path, target / path.name)
+            request = self.request(kit)
+            (package / REQUEST).write_bytes(request)
+            require(not os.path.lexists(output), "exists")
+            package.rename(output)
+        return rc.digest(request)
+
+    def verify(self, package):
+        require({p.name for p in package.iterdir()} == {"kit", REQUEST, SIGNATURE})
+        request = load(package / REQUEST)
+        Ed25519PublicKey.from_public_bytes(self.delivery_key).verify(
+            load(package / SIGNATURE, 64), request
+        )
+        require(request.startswith(DOMAIN), "domain")
+        require(request == self.request(package / "kit"), "delivery")
+        return json.loads(request[len(DOMAIN) :])
+
+    def stage(self, package, store):
+        require(not store.is_relative_to(package) and not package.is_relative_to(store))
+        meta = self.verify(package)
+        slot = store / self.slot
+        require(slot.resolve() == slot and not slot.is_relative_to(package), "store")
+        slot.mkdir(parents=True, exist_ok=True, mode=0o700)
+        require(slot.resolve() == slot)
+        path = slot / "selection.json"
+        with m.exclusive(slot / "delivery.lock"):
+            current = m.read(path) if os.path.lexists(path) else None
+            # A committed folder can outlive an interrupted or missing receipt.
+            # Only reverify that exact sequence before allowing further promotions.
+            highest = max(
+                (int(p.name) for p in slot.iterdir() if p.name.isdecimal()), default=0
+            )
+            if highest > (current["sequence"] if current is not None else 0):
+                require(self.sequence == highest, "recover highest delivery first")
+            if current is not None:
+                require(
+                    self.sequence >= current["sequence"]
+                    and meta["build"] >= current["build"]
+                    and rc._version(meta["version"]) >= rc._version(current["version"]),
+                    "rollback",
+                )
+                if self.sequence == current["sequence"]:
+                    require(meta == current, "conflict")
+                if meta["build"] == current["build"]:
+                    require(meta["identity"] == current["identity"], "conflict")
+            target = slot / str(self.sequence)
+            if not os.path.lexists(target):
+                with tempfile.TemporaryDirectory(dir=slot) as temp:
+                    candidate = Path(temp) / "verified"
+                    shutil.copytree(package, candidate, symlinks=True)
+                    require(self.verify(candidate) == meta, "copy")
+                    candidate.rename(target)
+            else:
+                require(self.verify(target) == meta, "conflict")
+            if meta != current:
+                m.write(path, meta)
+            return target / "kit"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["prepare", "verify", "stage"])
+    parser.add_argument("--app-key", type=bytes.fromhex, required=True)
+    parser.add_argument("--delivery-key", type=bytes.fromhex, required=True)
+    parser.add_argument("--channel", choices=["preview", "stable"], required=True)
+    parser.add_argument("--sequence", type=int, required=True)
+    parser.add_argument("--package", type=Path, required=True)
+    parser.add_argument("--store", type=Path)
+    parser.add_argument("--python-root", type=Path)
+    parser.add_argument("--feed", type=Path)
+    args = parser.parse_args()
+    if args.action == "prepare" and not (args.python_root and args.feed):
+        parser.error("prepare needs --python-root and --feed")
+    if args.action == "stage" and not args.store:
+        parser.error("stage needs --store")
+    try:
+        release = Delivery(args.app_key, args.delivery_key, args.channel, args.sequence)
+        package = args.package.absolute()
+        if args.action == "prepare":
+            print(
+                "Unsigned request SHA-256",
+                release.prepare(package, args.python_root, args.feed.absolute()),
+            )
+        elif args.action == "verify":
+            print(json.dumps(release.verify(package), sort_keys=True))
+        else:
+            print(
+                "Verified local staging directory",
+                release.stage(package, args.store.absolute()),
+            )
+    except Exception as exc:  # noqa: BLE001 - never log private paths or content
+        parser.exit(
+            1,
+            f"Delivery stopped ({type(exc).__name__}). Check signatures, scope, sequence, files and storage.\n",
+        )
+
+
+if __name__ == "__main__":
+    main()

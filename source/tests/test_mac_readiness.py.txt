@@ -1,0 +1,180 @@
+"""Exercise actual launcher logic with fictional local programs and a loopback cockpit."""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+from http.client import HTTPConnection
+from pathlib import Path
+
+import pytest
+
+from csconsole_myagent import local_app
+from scripts import record_assist
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize(
+    "requested,actual,expected",
+    [
+        ("", "rehearsal", True),
+        ("read", "read", True),
+        ("sandbox", "sandbox", True),
+        ("", "sandbox", False),
+        ("read", "rehearsal", False),
+        ("sandbox", "read", False),
+        ("production", "production", False),
+        ("read", "legacy", False),
+        ("read", "drift", False),
+        ("read", "timeout", False),
+        ("", "foreign", False),
+        ("", "start", True),
+        ("read", "start", False),
+    ],
+)
+def test_mac_launcher(tmp_path, requested, actual, expected):
+    def program(name, body):
+        exe = tmp_path / name
+        exe.write_text("#!/bin/bash\nset -eu\n" + body)
+        exe.chmod(0o755)
+
+    program("uname", "echo Darwin")
+    program("open", "touch opened")
+    program("lsof", 'if [ "$ACTUAL" != start ]; then echo 999999; fi')
+    program("uv", 'case "$*" in *doctor*) touch doctor;; *app*) touch started;; esac')
+    program(
+        "curl",
+        r"""
+[[ "$*" == *"--noproxy *"* ]] || exit 5
+if [[ "$*" != *"browser-mode"* ]]; then
+  if [[ "$ACTUAL" == foreign || ( "$ACTUAL" == start && ! -e started ) ]]; then exit 7; fi
+  echo '{"app": "consoleiq"}'
+  exit
+fi
+case "$ACTUAL" in
+  start) ACTUAL=rehearsal;;
+  legacy) echo '{"app": "consoleiq"}'; exit;;
+  drift) if [ -e doctor ]; then ACTUAL=sandbox; else ACTUAL=read; fi;;
+  timeout) exit 28;;
+esac
+printf '{"consoleiq_browser_mode": "%s"}' "$ACTUAL"
+""",
+    )
+    script = tmp_path / "launch.sh"
+    script.write_bytes((ROOT / "launch.sh").read_bytes())
+    result = subprocess.run(
+        ["/bin/bash", str(script)],
+        check=False,
+        timeout=8,
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": f"{tmp_path}:/usr/bin:/bin",
+            "CONSOLEIQ_BROWSER_MODE": requested,
+            "ACTUAL": actual,
+        },
+    )
+    assert (result.returncode == 0) == expected, result
+    assert (tmp_path / "opened").exists() == expected
+    assert (tmp_path / "started").exists() == (actual == "start")
+    assert (tmp_path / "doctor").exists() == (expected or actual == "drift")
+
+
+@pytest.mark.parametrize(
+    "startup,expected",
+    [
+        ("read", "read"),
+        ("sandbox", "sandbox"),
+        ("", "rehearsal"),
+        ("PRIVATE", "rehearsal"),
+    ],
+)
+def test_mode_frozen_before_first_tool(tmp_path, monkeypatch, startup, expected):
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(tmp_path))
+    monkeypatch.setenv("CONSOLEIQ_BROWSER_MODE", startup)
+    with local_app.create_app_server(port=0, idle_seconds=0) as app:
+        monkeypatch.setenv(
+            "CONSOLEIQ_BROWSER_MODE", "sandbox" if expected != "sandbox" else ""
+        )
+        t = threading.Thread(target=app.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = HTTPConnection("127.0.0.1", app.server_port, timeout=5)
+            conn.request("GET", "/health?browser-mode")
+            assert conn.getresponse().read().decode() == json.dumps(
+                {"consoleiq_browser_mode": expected}
+            )
+            assert app._browser_host is None
+            from csconsole_myagent.local_health import _browser
+
+            assert _browser(None, app._browser_mode)["mode"] == expected
+            conn.request(
+                "POST",
+                "/api/runs/browser",
+                json.dumps({"action": "readiness"}),
+                {
+                    "X-CSConsole-Token": app.csrf_token,
+                    "Content-Type": "application/json",
+                },
+            )
+            status = json.load(conn.getresponse())
+            assert status["mode"] == expected
+            assert "Python" in status["runtime"] and str(tmp_path) not in json.dumps(
+                status
+            )
+            assert app._browser_host.active is None
+            assert ("plan" in app._browser_host.modes) == (expected == "sandbox")
+            conn.close()
+        finally:
+            app.shutdown()
+            t.join(timeout=3)
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_mac_chrome_is_distinct_from_override(tmp_path, monkeypatch, exists):
+    binary = tmp_path / "private-chrome"
+    binary.touch(mode=0o755)
+    monkeypatch.setenv("CHROME_PATH", str(binary))
+    monkeypatch.setattr(sys, "platform", "darwin")
+    original = Path.is_file
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda p: exists if str(p).startswith("/Applications/") else original(p),
+    )
+    monkeypatch.setattr(os, "access", lambda p, flags: True)
+    hint = record_assist.browser_hint()
+    assert "Rehearsal override found" in hint and "ignores CHROME_PATH" in hint
+    assert ("Mac Chrome found" in hint) == exists
+    assert str(tmp_path) not in hint
+    binary.unlink()
+    assert "missing or not executable" in record_assist.browser_hint()
+
+
+def test_mac_source_uses_installed_console_entrypoint(tmp_path):
+    env_bin = tmp_path / ".venv" / "bin"
+    env_bin.mkdir(parents=True)
+    for path, body in [
+        (tmp_path / "uv", "exit 55"),
+        (env_bin / "consoleiq", 'test "$1" = doctor && touch project'),
+        (
+            tmp_path / "curl",
+            """case "$*" in
+        *browser-mode*) echo '{"consoleiq_browser_mode": "rehearsal"}';;
+        *) echo '{"app":"consoleiq"}';;
+        esac""",
+        ),
+    ]:
+        path.write_text("#!/bin/bash\n" + body)
+        path.chmod(0o755)
+    script = tmp_path / "launch.sh"
+    script.write_bytes((ROOT / "launch.sh").read_bytes())
+    subprocess.run(
+        ["/bin/bash", str(script), "--no-browser"],
+        check=True,
+        timeout=8,
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+    )
+    assert (tmp_path / "project").exists()

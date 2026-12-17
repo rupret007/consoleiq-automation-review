@@ -1,6 +1,7 @@
 """Fictional response variations, replay controls and operator-only findings."""
 
 import json
+import os
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -273,3 +274,58 @@ def test_ledger_needs_confirmation_attempt_for_recovery(tmp_path):
     assert flow.confirmation_attempted()
     s.tip.return_value = "changed"
     assert not flow.confirmation_attempted()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX browser pilot")
+@pytest.mark.parametrize(
+    "bundled,path_node,source,detected",
+    [(None, True, "PATH", True), (None, False, "PATH", False),
+     (0o755, False, "bundled", True), (0o644, True, "bundled", False)],
+)
+def test_browser_setup_follows_launch_selection(
+    tmp_path, monkeypatch, bundled, path_node, source, detected
+):
+    import subprocess
+    import sys
+
+    from csconsole_myagent import source_status
+    from scripts import browser_profile, browser_transport
+    from scripts.guided_browser import Host
+
+    monkeypatch.delenv("CONSOLEIQ_BROWSER_MODE", raising=False)
+    monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=AssertionError("started process")))
+    monkeypatch.setattr(browser_profile, "__file__", str(tmp_path / "scripts/browser_profile.py"))
+    monkeypatch.setattr(browser_transport, "root", tmp_path)
+    monkeypatch.setattr(source_status, "warehouse_reader", lambda: "Package not found")
+    package = tmp_path / "node_modules/@playwright/mcp"
+    package.mkdir(parents=True)
+    version = browser_profile.PACKAGE.rsplit("@", 1)[1]
+    (package / "package.json").write_text(json.dumps({"version": version}))
+    cli = package / "cli.js"
+    cli.touch()
+    env = tmp_path / ".venv/bin"
+    env.mkdir(parents=True)
+    (env / "python").symlink_to(sys.executable)
+    monkeypatch.setattr(sys, "executable", str(env / "python"))
+    if bundled:
+        (env / "node").touch(mode=bundled)
+    other = tmp_path / "other"
+    other.mkdir()
+    if path_node:
+        (other / "node").touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(other))
+    selected = browser_profile.launch_command(tmp_path, rehearsal=True)[0]
+    assert selected == (str(env / "node") if bundled else "node")
+    for owner in ("standalone_cockpit", "cursor_agent_hub"):
+        host = Host(owner)
+        result = host.handle({"action": "readiness"})
+        assert result["checks"][f"Node executable ({source})"] is detected
+        assert result["checks"]["Pinned local Playwright MCP"]
+        assert result["optional_reader"] == "Package not found"
+        assert str(tmp_path) not in json.dumps(result)
+        assert host.active is None
+        active = host.active = object()
+        assert host.handle({"action": "readiness"}) == result
+        assert host.active is active
+    cli.unlink()
+    assert not assist.readiness(())["checks"]["Pinned local Playwright MCP"]

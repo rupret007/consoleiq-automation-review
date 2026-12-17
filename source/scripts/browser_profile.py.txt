@@ -57,6 +57,15 @@ def arguments(
     return [*args, "--user-data-dir", str(profile), "--output-dir", str(output)]
 
 
+def node_command(root: Path) -> str:
+    """Select the same runtime for preflight and launch, without starting Node."""
+    binary = root / ".venv" / ("Scripts/node.exe" if os.name == "nt" else "bin/node")
+    # Resolving a symlinked Python would lose its virtual environment.
+    if Path(sys.executable).parent == binary.parent and binary.is_file():
+        return str(binary)
+    return "node"
+
+
 def launch_command(home, *, rehearsal=False, port=None):
     import json
 
@@ -66,7 +75,7 @@ def launch_command(home, *, rehearsal=False, port=None):
     if manifest.exists():
         if json.loads(manifest.read_text())["version"] != PACKAGE.rsplit("@", 1)[1]:
             raise RuntimeError("Unexpected Playwright MCP version. Run npm ci.")
-        return ["node", str(manifest.parent / "cli.js"), *args[2:]]
+        return [node_command(modules.parent), str(manifest.parent / "cli.js"), *args[2:]]
     return ["npx", *args]
 
 

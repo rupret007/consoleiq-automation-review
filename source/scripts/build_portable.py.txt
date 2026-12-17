@@ -1,0 +1,199 @@
+"""Build a native offline pilot folder from clean, administrator-supplied runtimes."""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from csconsole_myagent import managed as m
+from scripts import package_bundles, portable_start
+
+ROOT = Path(__file__).resolve().parents[1]
+WIN = os.name == "nt"
+
+
+def copy_python(base, runtime):
+    # Use a dedicated standalone distribution. Never copy an existing site or scripts.
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    prefix = runtime / ".venv"
+    dest = m._python(runtime).parent
+    dest.mkdir(parents=True)
+    std = Path("Lib" if WIN else f"lib/{version}")
+    source = base / std
+    if not (base / "BUILD").is_file() or not (source / "os.py").is_file():
+        raise ValueError(
+            "Expected a clean native standalone Python matching the builder"
+        )
+    shutil.copytree(
+        source,
+        (dest if WIN else prefix) / std,
+        ignore=shutil.ignore_patterns(
+            "site-packages",
+            "__pycache__",
+            "*.pyc",
+            "sitecustomize.py",
+            "usercustomize.py",
+        ),
+    )
+    if WIN:
+        for path in [base / "python.exe", *base.glob("*.dll")]:
+            shutil.copy2(path, dest / path.name)
+        shutil.copytree(base / "DLLs", dest / "DLLs")
+    else:
+        shutil.copy2(base / "bin" / version, m._python(runtime))
+        for path in (base / "lib").glob("libpython*"):
+            shutil.copy2(path, prefix / "lib" / path.name)
+    if (base / "LICENSE.txt").exists():
+        shutil.copy2(base / "LICENSE.txt", prefix / "LICENSE.txt")
+    return (Path("Scripts") if WIN else Path()) / std / "site-packages"
+
+
+def check_node(runtime, home):
+    """Prove packaged stdio initializes with no system toolchain or real browser."""
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "offline-check", "version": "1"},
+        },
+    }
+    env = {
+        k: v for k, v in m._environment().items() if not k.upper().startswith("NODE_")
+    }
+    env.update(HOME=home, USERPROFILE=home, LOCALAPPDATA=home, PATH="")
+    result = subprocess.run(
+        [
+            str(m._python(runtime).with_name("node.exe" if WIN else "node")),
+            str(runtime / "node_modules/@playwright/mcp/cli.js"),
+            "--isolated",
+            "--headless",
+        ],
+        env=env,
+        cwd=home,
+        timeout=30,
+        check=True,
+        stderr=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        input=json.dumps(request) + "\n",
+        text=True,
+    )
+    response = json.loads(result.stdout)
+    if response["id"] != 1 or response["result"]["serverInfo"]["name"] != "Playwright":
+        raise ValueError("Unexpected packaged MCP identity")
+
+
+def build(output, python_root, public_key, channel):
+    output = output.absolute()
+    if not m.rc._hex(public_key) or channel not in ("stable", "preview"):
+        raise ValueError("Supply the approved public verification key and channel")
+    if os.path.lexists(output) or output.resolve().is_relative_to(ROOT):
+        raise ValueError("Choose a new directory outside the source checkout")
+    m.installation_tools()
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        work = Path(temp).resolve()
+        kit = work / "kit"
+        payload = kit / "payload"
+        runtime = payload / "runtime"
+        supervisor = payload / "supervisor"
+        site = copy_python(python_root.resolve(), runtime)
+        node = Path(shutil.which("node")).resolve()
+        shutil.copy2(node, m._python(runtime).with_name("node.exe" if WIN else "node"))
+        platform = "windows" if WIN else "mac"
+        archive = package_bundles.package_bundles(
+            out_dir=work / "package", platforms=(platform,), with_read_login=False
+        )[platform]
+        supervisor.mkdir()
+        m.unpack(archive, supervisor)
+        # Build from the same files we will seal. The build host alone uses uv/npm.
+        m.dependencies(supervisor)
+        packages = package_bundles._find_site_packages(supervisor)
+        shutil.copytree(
+            packages,
+            runtime / ".venv" / site,
+            ignore=shutil.ignore_patterns(
+                "__pycache__",
+                "*.pyc",
+                "_virtualenv.*",
+                "uv_build.json",
+                "direct_url.json",
+            ),
+        )
+        shutil.copytree(
+            supervisor / "node_modules",
+            runtime / "node_modules",
+            ignore=shutil.ignore_patterns(".bin"),
+        )
+        for name in (".venv", "node_modules"):
+            shutil.rmtree(supervisor / name)
+        config = {
+            "public_key": public_key,
+            "channel": channel,
+            "site": site.as_posix(),
+            "seal": m.runtime_seal(runtime),
+            "bytes": sum(p.stat().st_size for p in runtime.rglob("*") if p.is_file()),
+            "locks": {
+                name: m.rc.digest((supervisor / name).read_bytes())
+                for name in ("uv.lock", "package-lock.json")
+            },
+        }
+        (payload / "kit.json").write_bytes(m.rc.canonical(config))
+        (kit / "releases").mkdir()
+        shutil.copy2(ROOT / "scripts/portable_start.py", kit / "start.py")
+        (kit / "payload.sha256").write_text(
+            portable_start.fingerprint(payload), encoding="ascii"
+        )
+        shortcut = kit / ("ConsoleIQ.cmd" if WIN else "ConsoleIQ.command")
+        if WIN:
+            shortcut.write_text(
+                '@echo off\nsetlocal\ncd /d "%~dp0" || exit /b 1\n"payload\\runtime\\.venv\\Scripts\\python.exe" -I -B -S start.py open --browser\nif errorlevel 1 (\n  pause\n  exit /b 1\n)\n',
+                encoding="ascii",
+            )
+        else:
+            shortcut.write_text(
+                '#!/bin/sh\ncd "$(dirname "$0")" || exit 1\n./payload/runtime/.venv/bin/python -I -B -S start.py open --browser || { echo "Press Return to close."; read -r answer; exit 1; }\n',
+                encoding="ascii",
+            )
+            shortcut.chmod(0o755)
+        with tempfile.TemporaryDirectory() as home:
+            check_node(runtime, home)
+            env = m._environment()
+            env.update(
+                HOME=home,
+                USERPROFILE=home,
+                LOCALAPPDATA=home,
+                CS_CONSOLE_MCP_HOME=home,
+                PATH="",
+            )
+            subprocess.run(
+                [
+                    str(m._python(runtime)),
+                    "-I",
+                    "-B",
+                    "-S",
+                    str(kit / "start.py"),
+                    "--help",
+                ],
+                cwd=kit,
+                env=env,
+                timeout=60,
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+        kit.rename(output)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--python-root", type=Path, required=True)
+    parser.add_argument("--public-key", required=True)
+    parser.add_argument("--channel", choices=["stable", "preview"], default="preview")
+    args = parser.parse_args()
+    build(args.output, args.python_root, args.public_key, args.channel)

@@ -1,0 +1,376 @@
+"""Manual notification only. Never download, unpack, install or execute a release."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import platform
+import re
+import sqlite3
+import stat
+import threading
+import unicodedata
+import zipfile
+from contextlib import closing, contextmanager
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+from . import __version__
+from .history_sources import FORMATS
+
+MAX_ZIP = 512 * 1024 * 1024
+DOMAIN = b"ConsoleIQ-release-v1\0"
+FIELDS = {
+    "product",
+    "channel",
+    "system",
+    "arch",
+    "key_id",
+    "version",
+    "build",
+    "commit",
+    "locks",
+    "providers",
+    "notes",
+    "expires",
+    "size",
+    "sha256",
+}
+
+
+class Refused(Exception):
+    pass
+
+
+def require(condition, reason="invalid"):
+    if not condition:
+        raise Refused(reason)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical(obj):
+    return json.dumps(
+        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode()
+
+
+def _unique(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs))
+    return result
+
+
+def _json(raw, keys):
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    require(type(data) is dict and set(data) == keys)
+    return data
+
+
+def _hex(value, length=64):
+    return isinstance(value, str) and re.fullmatch(f"[0-9a-f]{{{length}}}", value)
+
+
+def _version(value):
+    require(
+        isinstance(value, str)
+        and re.fullmatch(r"(?:0|[1-9][0-9]{0,6})(?:\.(?:0|[1-9][0-9]{0,6})){2}", value)
+    )
+    return tuple(map(int, value.split(".")))
+
+
+def _plain(path, directory=False):
+    info = path.lstat()
+    require(
+        not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+        "unsafe_path",
+    )
+    require(
+        stat.S_ISDIR(info.st_mode)
+        if directory
+        else stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+        "unsafe_path",
+    )
+    return info
+
+
+@contextmanager
+def _file(path, limit):
+    require(path.is_absolute() and path.resolve(strict=True) == path, "unsafe_path")
+    for parent in path.parents:
+        _plain(parent, True)
+    before = _plain(path)
+    require(0 < before.st_size <= limit, "size")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        require(os.path.samestat(before, os.fstat(stream.fileno())), "changed")
+        yield stream
+        after = _plain(path)
+        require(
+            os.path.samestat(before, after)
+            and (before.st_size, before.st_mtime_ns)
+            == (after.st_size, after.st_mtime_ns)
+            and path.resolve(strict=True) == path,
+            "changed",
+        )
+
+
+def _verify(raw, key):
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    env = _json(raw, {"payload", "signature"})
+    payload = base64.b64decode(env["payload"], validate=True)
+    signature = base64.b64decode(env["signature"], validate=True)
+    try:
+        Ed25519PublicKey.from_public_bytes(key).verify(signature, DOMAIN + payload)
+    except InvalidSignature as exc:
+        raise Refused("signature") from exc
+    return _json(payload, FIELDS)
+
+
+def _validate(m, scope, key, today):
+    require(all(m[k] == v for k, v in scope.items()), "destination")
+    require(m["key_id"] == digest(key), "signature")
+    require(type(m["build"]) is int and 0 < m["build"] < 2**63)
+    _version(m["version"])
+    require(_hex(m["commit"], 40) and _hex(m["sha256"]))
+    require(type(m["size"]) is int and 0 < m["size"] <= MAX_ZIP)
+    locks = m["locks"]
+    require(
+        isinstance(locks, dict)
+        and set(locks) == {"uv.lock", "package-lock.json"}
+        and all(_hex(d) for d in locks.values())
+    )
+    require(
+        m["providers"] == {k: [v[0]] for k, v in FORMATS.items()}
+        and all(type(v[0]) is int for v in m["providers"].values()),
+        "providers",
+    )
+    require(
+        isinstance(m["notes"], str)
+        and 0 < len(m["notes"]) <= 600
+        and m["notes"].isprintable()
+    )
+    expires = date.fromisoformat(m["expires"])
+    require(expires.isoformat() == m["expires"] and expires >= today, "expired")
+    return digest(
+        canonical({k: v for k, v in m.items() if k not in ("expires", "key_id")})
+    )
+
+
+def inspect_zip(stream, system, version):
+    """Inspect the directory and two bounded lockfiles without extracting any files."""
+    with zipfile.ZipFile(stream) as z:
+        files = z.infolist()
+        require(0 < len(files) <= 10000, "archive")
+        label = {"windows": "Windows", "linux": "Linux", "darwin": "Mac"}[system]
+        prefix = f"ConsoleIQ-{label}-v{version}/"
+        require(sum(f.file_size for f in files) <= MAX_ZIP, "archive")
+        names = set()
+        locks = {}
+        for f in files:
+            parts = f.filename.split("/")
+            name = unicodedata.normalize("NFC", f.filename).casefold()
+            require(
+                f.filename.startswith(prefix)
+                and f.compress_type in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED)
+                and not f.is_dir()
+                and not f.flag_bits & 1
+                and not stat.S_ISLNK(f.external_attr >> 16)
+                and f.orig_filename == f.filename
+                and name not in names
+                and "\\" not in name
+                and ":" not in name
+                and all(
+                    p and p not in {".", ".."} and p == p.rstrip(" .") for p in parts
+                ),
+                "archive",
+            )
+            names.add(name)
+            require(
+                not set(name.split("/"))
+                & {
+                    "_bundled_secrets.py",
+                    "cs_key.enc",
+                    ".env",
+                    "browser-profile",
+                    "runs",
+                    "corpus.db.enc",
+                    "ledger.json",
+                    "evidence.json",
+                    "vendor",
+                },
+                "archive",
+            )
+            if len(parts) == 2 and parts[1] in {"uv.lock", "package-lock.json"}:
+                require(
+                    parts[1] not in locks and f.file_size <= 4 * 1024 * 1024, "archive"
+                )
+                locks[parts[1]] = digest(z.read(f))
+        require(
+            len(locks) == 2 and len({f.filename.split("/")[0] for f in files}) == 1,
+            "archive",
+        )
+        require(z.testzip() is None, "archive")
+        return locks
+
+
+def artifact(stream):
+    size = os.fstat(stream.fileno()).st_size
+    sha = hashlib.sha256()
+    remaining = size
+    while remaining:
+        chunk = stream.read(min(remaining, 1 << 20))
+        require(chunk, "changed")
+        sha.update(chunk)
+        remaining -= len(chunk)
+    return size, sha.hexdigest()
+
+
+def _today():
+    return datetime.now(UTC).date()
+
+
+def _remember(directory, slot, m, identity):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _plain(directory, True)
+    require(directory.resolve() == directory, "unsafe_path")
+    database = directory / "release-check.sqlite3"
+    if database.exists() or database.is_symlink():
+        _plain(database)
+    with closing(sqlite3.connect(database, timeout=2)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS seen(slot TEXT PRIMARY KEY, build INTEGER, version TEXT, digest TEXT, checked TEXT)"
+        )
+        today = _today().isoformat()
+        require(today <= m["expires"], "expired")
+        previous = db.execute(
+            "SELECT build,version,digest,checked FROM seen WHERE slot=?", (slot,)
+        ).fetchone()
+        if previous:
+            build, version, old, checked = previous
+            require(today >= checked, "clock")
+            require(
+                m["build"] >= build and _version(m["version"]) >= _version(version),
+                "rollback",
+            )
+            if m["build"] == build:
+                require(identity == old, "conflict")
+        db.execute(
+            "INSERT OR REPLACE INTO seen VALUES (?,?,?,?,?)",
+            (slot, m["build"], m["version"], identity, today),
+        )
+
+
+class ReleaseCheck:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.config = {
+            k: os.getenv("CONSOLEIQ_RELEASE_" + k, "")
+            for k in ("ROOT", "KEY", "CHANNEL", "BUILD", "IDENTITY")
+        }
+        self.directory = Path.home() / ".csconsole-myagent"
+        machine = platform.machine().lower()
+        self.scope = {
+            "product": "ConsoleIQ",
+            "channel": self.config["CHANNEL"] or "stable",
+            "system": platform.system().lower(),
+            "arch": {"amd64": "x86_64", "aarch64": "arm64"}.get(machine, machine),
+        }
+
+    def check(self):
+        if not self.config["ROOT"]:
+            return {"status": "disabled"}
+        if not self.lock.acquire(False):
+            return {"status": "busy"}
+        try:
+            return self._check()
+        except Refused as exc:
+            return {"status": exc.args[0]}
+        except ImportError:
+            return {"status": "dependency"}
+        except (sqlite3.Error, OSError):
+            return {"status": "unavailable"}
+        except Exception:  # noqa: BLE001 - no paths or parser diagnostics in UI
+            return {"status": "invalid"}
+        finally:
+            self.lock.release()
+
+    def _check(self):
+        c = self.config
+        s = self.scope
+        require(
+            s["system"] in {"linux", "windows", "darwin"}
+            and s["arch"] in {"x86_64", "arm64"}
+            and s["channel"] in {"stable", "preview"},
+            "configuration",
+        )
+        require(_hex(c["KEY"]), "configuration")
+        key = bytes.fromhex(c["KEY"])
+        require(
+            re.fullmatch(r"[1-9][0-9]{0,18}", c["BUILD"])
+            and _hex(c["IDENTITY"])
+            or not c["BUILD"]
+            and not c["IDENTITY"],
+            "configuration",
+        )
+        installed = int(c["BUILD"] or "0")
+        root = Path(c["ROOT"])
+        require(
+            root.is_absolute()
+            and ".." not in root.parts
+            and not str(root).startswith(("//", "\\\\")),
+            "configuration",
+        )
+        slot = f"{s['channel']}/{s['system']}-{s['arch']}"
+        folder = root / "ConsoleIQ" / slot
+        require(
+            not self.directory.is_relative_to(root)
+            and not root.is_relative_to(self.directory),
+            "configuration",
+        )
+        with _file(folder / "latest.json", 32768) as f:
+            raw = f.read(32769)
+            require(len(raw) <= 32768)
+        m = _verify(raw, key)
+        identity = _validate(m, s, key, _today())
+        require(
+            m["build"] >= installed and _version(m["version"]) >= _version(__version__),
+            "rollback",
+        )
+        if m["build"] == installed:
+            require(
+                identity == c["IDENTITY"] and m["version"] == __version__, "conflict"
+            )
+        with _file(folder / f"ConsoleIQ-{m['build']}.zip", MAX_ZIP) as f:
+            require(artifact(f) == (m["size"], m["sha256"]), "damaged")
+            require(inspect_zip(f, s["system"], m["version"]) == m["locks"], "damaged")
+        _remember(self.directory, slot, m, identity)
+        status = (
+            "current"
+            if installed == m["build"]
+            else "available"
+            if installed or _version(m["version"]) > _version(__version__)
+            else "compare"
+        )
+        return {
+            "status": status,
+            "identity": identity,
+            "version": m["version"],
+            "build": str(m["build"]),
+            "channel": s["channel"],
+            "notes": m["notes"],
+            "sha256": m["sha256"],
+            "expires": m["expires"],
+        }

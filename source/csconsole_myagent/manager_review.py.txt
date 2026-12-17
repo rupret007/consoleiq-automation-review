@@ -1,0 +1,727 @@
+"""Internal snapshot of an explicitly selected local book. No connector calls."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import date, timedelta
+
+from .account_intel import _parse_date, case_owner_key, load_alias_metadata
+from .case_facts import (
+    observed_case_state,
+    open_work,
+    plan_active,
+    plan_completed,
+    severity_number,
+)
+from .exports.scope import ExportScope
+from .observation_dates import source_day
+from .pulse_labels import PULSE_COLORS, pulse_bucket, pulse_label
+
+HEADERS = ["Account", "Evidence", "Finding", "Owner", "Detail", "Reference"]
+METRICS = ("Open plans", "Overdue actions", "Open barriers", "Stale pulses")
+VERSION = "manager-week-1"
+BASELINE_LIMIT = 1_000_000
+
+
+def digest(value):
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+
+
+def report_day(value):
+    """Keep workbook date formats, but never accept just an ISO prefix."""
+    if isinstance(value, str):
+        raw = value.strip()
+        if "-" in raw:
+            return source_day(raw)
+        if "," in raw and not re.fullmatch(r"[0-9]{2},[0-9]{3}(?:[.][0-9]+)?", raw):
+            return None
+    return _parse_date(value)
+
+
+def text(value):
+    return " ".join(re.sub(r"[\x00-\x1f]", " ", str(value or "")).split())
+
+
+def require(test):
+    if not test:
+        raise ValueError("Check account ownership, coverage and record identity.")
+
+
+def unique(rows, account, kind, seen):
+    result = []
+    for row in rows:
+        require(isinstance(row, dict))
+        key = text(row.get("record_id") or row.get("record_url"))
+        if kind == "TAC":
+            key = text(row.get("sr_number"))
+            require(re.fullmatch("[0-9]{9}", key))
+        if key:
+            token = kind, key
+            signature = digest([account, row])
+            if token in seen:
+                require(signature == seen[token])
+                continue
+            seen[token] = signature
+        result.append(row)
+    return result
+
+
+def action_owner(plan):
+    """The current action assignment is independent of its deadline."""
+    owner = text(plan.get("next_action_owner_name")) or "Unconfirmed"
+    contact = text(plan.get("plan_owner_name")) or text(plan.get("owner"))
+    if contact and contact != owner:
+        return f"{owner} (plan contact: {contact})"
+    return owner
+
+
+def plan_index(records, account):
+    """Bind dates to the same plan, title and next action within this book."""
+    indexed = {}
+    for p in records:
+        ref = text(p.get("record_id") or p.get("record_url"))
+        if not ref:
+            continue
+        key = digest([account, ref])
+        title = text(p.get("plan_name") or p.get("title"))
+        action = text(p.get("next_action"))
+        due = report_day(p.get("due_iso") or p.get("next_action_due"))
+        indexed[key] = (
+            p,
+            [
+                digest([key, title]) if title and title != "unnamed plan" else None,
+                digest([key, action, text(p.get("action_item_id"))])
+                if action
+                else None,
+                due.isoformat() if due and action else None,
+            ],
+        )
+    return indexed
+
+
+def compare_dates(before, current, today, changes, gaps):
+    """A missing row cannot demonstrate completion. Keep visibility separate."""
+    prior = before.get("dates")
+    count = before["counts"][0]
+    if prior is not None:
+        require(isinstance(prior, dict) and len(prior) == count)
+        for key, fields in prior.items():
+            require(isinstance(fields, list) and len(fields) == 3)
+            title, action, due = fields
+            require(
+                re.fullmatch("[a-f0-9]{64}", key)
+                and all(
+                    x is None or isinstance(x, str) and re.fullmatch("[a-f0-9]{64}", x)
+                    for x in (title, action)
+                )
+                and (
+                    due is None
+                    or action
+                    and isinstance(due, str)
+                    and date.fromisoformat(due).isoformat() == due
+                )
+            )
+    if count is None or current["baseline"]["counts"][0] is None:
+        return
+    if prior is None or current["baseline"]["dates"] is None:
+        if count or current["counts"][0]:
+            gaps.append("Plan history unavailable or missing references")
+        return
+    findings = []
+    for key, (p, fields) in sorted(current["index"].items()):
+        active = plan_active(p.get("status"))
+        title, action, due = fields
+        old = prior.get(key)
+        if not old and not active:
+            continue
+        if not old:
+            kind, note = (
+                "Newly visible",
+                "Absent from the prior open list. Check origin.",
+            )
+        elif not title or title != old[0]:
+            gaps.append("Plan identity or title changed")
+            continue
+        elif not active:
+            kind = "Reported outcome"
+            note = "Completed" if plan_completed(p["status"]) else "Cancelled"
+        elif action != old[1]:
+            kind, note = (
+                "Action changed",
+                "Different next action. Review the current commitment.",
+            )
+        elif not action:
+            continue
+        elif not due or not old[2]:
+            if due == old[2]:
+                continue
+            kind, note = (
+                "Date coverage",
+                f"Due {old[2] or 'unknown'} → {due or 'unknown'}",
+            )
+        elif due != old[2]:
+            kind, note = "Due date changed", f"Next action {old[2]} → {due}"
+            if current["priority"][0] > 5:
+                current["priority"] = (
+                    5,
+                    f"Confirm the revised date and impact for {text(p.get('plan_name') or p.get('title'))}.",
+                )
+        elif today - timedelta(days=7) <= date.fromisoformat(due) < today:
+            kind, note = "Became overdue", f"Due date unchanged at {due}"
+        else:
+            continue
+        findings.append(
+            [
+                current["name"],
+                kind,
+                text(p.get("plan_name") or p.get("title")) or "Unnamed",
+                action_owner(p)
+                if action and active
+                else text(p.get("owner")) or "Unassigned / unknown",
+                note,
+                text(p.get("record_id") or p.get("record_url")),
+            ]
+        )
+    missing = len(prior.keys() - current["index"].keys())
+    if missing:
+        gaps.append(f"Prior plans no longer visible ({missing}). Outcome unknown")
+    current["rows"][:0] = findings
+    for kind in dict.fromkeys(row[1] for row in findings):
+        total = sum(row[1] == kind for row in findings)
+        target = gaps if kind in ("Date coverage", "Newly visible") else changes
+        target.append(f"{kind} ({total})")
+
+
+def summarize(account, today, seen):
+    name = account["account_name"]
+    rows, gaps, asks = [], [], []
+
+    def add(kind, title, detail, row, ref):
+        rows.append(
+            [
+                name,
+                kind,
+                text(title) or "Unnamed",
+                text(row.get("owner")) or "Unassigned / unknown",
+                text(detail) or "No details",
+                text(ref) or "No reference",
+            ]
+        )
+
+    def flag(rank, message):
+        asks.append((rank, message))
+
+    for key in ("plans", "barriers"):
+        if account.get(key) is None or account.get(key + "_truncated") is not False:
+            gaps.append(key + " incomplete")
+    records = unique(account.get("plans") or [], name, "Plan", seen)
+    plans, barriers = open_work(
+        {
+            "plans": records,
+            "barriers": unique(account.get("barriers") or [], name, "Barrier", seen),
+        }
+    )
+    deadlines = []
+    late, ids = 0, []
+
+    def action_day(plan):
+        return report_day(plan.get("due_iso") or plan.get("next_action_due"))
+
+    for p in sorted(plans, key=lambda plan: action_day(plan) or date.max):
+        due = action_day(p)
+        action = text(p.get("next_action"))
+        title = text(p.get("plan_name") or p.get("title"))
+        milestone = text(p.get("description"))
+        modified = text(p.get("last_modified"))
+        if text(p.get("status")).casefold() in ("", "no status", "unknown"):
+            gaps.append("plan status unknown")
+        kind = "Plan"
+        evidence = {"owner": action_owner(p)} if action else p
+        ref = p.get("record_id") or p.get("record_url") or p.get("last_modified")
+        if action and due and due < today:
+            kind = "Overdue"
+            late += 1
+            flag(5, f"Confirm owner and revised date for {title} (due {due}).")
+        elif action and not due:
+            gaps.append("action date missing")
+        elif not action:
+            gaps.append("next action missing")
+        elif (due - today).days <= 7:
+            kind = "Due today" if due == today else "Next 7 days"
+            deadlines.append(
+                [
+                    str(due),
+                    name,
+                    action,
+                    evidence["owner"],
+                    title or "Unnamed",
+                    text(ref) or "No reference",
+                ]
+            )
+        add(
+            kind,
+            title,
+            (milestone + " · " if milestone else "")
+            + f"{action or 'No next action recorded'} · Due {due or 'unknown'} · {text(p.get('status')) or 'Check status'}"
+            + (f" · Last modified {modified}" if modified else ""),
+            evidence,
+            ref,
+        )
+    if deadlines:
+        first, _, task, *_ = deadlines[0]
+        flag(
+            6 if first == str(today) else 7,
+            f"Due {first} · Confirm ownership and progress on {task}.",
+        )
+    for b in barriers:
+        title = text(b.get("title") or b.get("reason"))
+        ref = text(b.get("record_id") or b.get("record_url"))
+        if ref:
+            ids.append(digest(ref))
+        rank = severity_number(b.get("severity"))
+        flag(
+            1 if rank <= 2 else 4,
+            f"Review adoption blocker {title} · {text(b.get('next_step')) or 'agree on next step'}.",
+        )
+        add(
+            "Barrier",
+            title,
+            " · ".join(
+                filter(
+                    None,
+                    [
+                        text(b.get(k))
+                        for k in ("severity", "status", "comments", "next_step")
+                    ],
+                )
+            ),
+            b,
+            ref or b.get("last_modified"),
+        )
+
+    pulse = account.get("pulse") or {}
+    # A display tone alone is not an operator assessment. Check all supplied
+    # rating labels together before accepting a weekly comparison.
+    label = pulse_label(pulse, context_rating=text(pulse.get("pulse")))
+    rating = pulse_bucket(label)
+    created = report_day(pulse.get("created_iso") or pulse.get("created"))
+    stale = (
+        bool(created and created <= today and (today - created).days > 90)
+        or pulse.get("stale") is True
+    )
+    issues = []
+    display_date = report_day(pulse.get("created"))
+    if created and display_date and created != display_date:
+        issues.append("conflicting dates")
+    if rating not in PULSE_COLORS:
+        issues.append(
+            "conflicting ratings"
+            if label == "Conflicting pulse ratings"
+            else "rating unavailable"
+            if not label
+            else "unknown rating"
+        )
+    if not created:
+        issues.append("date unavailable")
+    elif created > today:
+        issues.append("date after report day")
+    valid = not issues
+    if issues:
+        gaps.append("pulse or date unknown")
+    finding = rating
+    if issues:
+        finding = "Unverified · " + ", ".join(issues) + " · " + rating
+    if stale:
+        finding = "Historical only · " + finding + " · stale"
+    if stale or not valid:
+        flag(7, "Ask the service manager for a current pulse.")
+    elif rating in ("Red", "Yellow", "Gray"):
+        flag(
+            2 if rating != "Yellow" else 4,
+            f"Review the {rating} assessment with the service manager.",
+        )
+    add(
+        "Pulse",
+        finding,
+        pulse.get("comments"),
+        pulse,
+        created or "Date unknown",
+    )
+
+    tac = account.get("csone") or {}
+    stamp = report_day(tac.get("as_of"))
+    cases = unique(tac.get("recent_cases") or [], name, "TAC", seen)
+    observation = f"TAC snapshot {stamp}" if stamp else "TAC date unavailable"
+    if not stamp:
+        gaps.append(observation)
+    elif stamp > today:
+        gaps.append("TAC date after report day")
+        observation += " · Unverified (after report day)"
+        stamp = None
+    elif (today - stamp).days > 7:
+        gaps.append("TAC older than 7 days")
+        observation += " · Historical only (older than 7 days)"
+    if tac.get("closed_only"):
+        gaps.append("closed cases only")
+    total = tac.get("total_90d")
+    if type(total) is not int or total != len(cases):
+        gaps.append("TAC detail incomplete")
+    defects = {}
+    conflicts = set()
+    for case in cases:
+        sr = text(case["sr_number"])
+        opened = report_day(case.get("opened") or case.get("opened_date"))
+        case_date = observation
+        if stamp and opened and opened > stamp:
+            gaps.append("Case opened after TAC snapshot")
+            conflicts.add(sr)
+            case_date += f" · Unverified (opened {opened} after snapshot)"
+        state = observed_case_state(case)
+        rank = severity_number(case.get("severity") or case.get("severity_num"))
+        label = (
+            ("Open" if state else "Closed") if state is not None else "Status unknown"
+        )
+        if state is None:
+            gaps.append("TAC status unknown")
+        age = ""
+        if state and tac.get("closed_only"):
+            raise ValueError("Open record in a closed-only source")
+        if state:
+            age = (
+                f" · {(stamp - opened).days}d open"
+                if stamp and opened and opened <= stamp
+                else " · age unknown"
+            )
+            if rank > 4:
+                gaps.append("TAC severity unknown")
+            if rank <= 2:
+                flag(
+                    0 if rank == 1 else 2,
+                    f"Confirm current S{rank} impact on SR {sr} before escalation.",
+                )
+        for code in case.get("csc_ids") or []:
+            if re.fullmatch("CSC[a-z]{2}[0-9]{5}", code, re.IGNORECASE):
+                defects.setdefault(code.upper(), set()).add(sr)
+        add(
+            "TAC",
+            case.get("title") or case.get("subject") or sr,
+            f"{label}{age} · {text(case.get('severity')) or 'Severity unknown'} · {case_date}",
+            case,
+            "SR " + sr,
+        )
+    for code, refs in sorted(defects.items()):
+        if len(refs) > 1:
+            detail = observation + " · Shared reference only"
+            if refs & conflicts:
+                detail += " · Verify dates for SR " + ", ".join(
+                    sorted(refs & conflicts)
+                )
+            add(
+                "Shared defect",
+                code,
+                detail,
+                {},
+                ", ".join(sorted(refs)),
+            )
+            flag(3, f"Check recurring impact for {code} across {len(refs)} cases.")
+    if gaps:
+        flag(8, "Check incomplete coverage before drawing conclusions.")
+    if not asks:
+        flag(9, "Review next milestones at the regular check-in.")
+    coverage = ", ".join(dict.fromkeys(gaps)) or "No gaps flagged in supplied fields"
+    add(
+        "Coverage",
+        coverage,
+        f"{len(cases)} TAC rows shown · {observation}",
+        {},
+        "CSConsole / CSOne",
+    )
+    metrics = [len(plans), late, len(barriers), int(stale and valid)]
+    complete = [
+        "plans incomplete" not in gaps and "plan status unknown" not in gaps,
+        "plans incomplete" not in gaps
+        and "plan status unknown" not in gaps
+        and "action date missing" not in gaps
+        and "next action missing" not in gaps,
+        "barriers incomplete" not in gaps,
+        valid,
+    ]
+    index = plan_index(records, name)
+    dates = {
+        k: fields for k, (p, fields) in index.items() if plan_active(p.get("status"))
+    }
+    return {
+        "deadlines": deadlines,
+        "index": index,
+        "name": name,
+        "rows": rows,
+        "priority": min(asks),
+        "counts": metrics,
+        "limited": bool(gaps),
+        "baseline": {
+            "dates": dates if complete[0] and len(dates) == len(plans) else None,
+            "counts": [
+                n if ok else None for n, ok in zip(metrics, complete, strict=True)
+            ],
+            "pulse": rating if valid else None,
+            "blockers": sorted(ids) if complete[2] else [],
+        },
+    }
+
+
+def weekly_findings(before, after):
+    """Compare independent measurements only where both reviews support them."""
+    counts = before["counts"]
+    require(
+        isinstance(counts, list)
+        and len(counts) == len(METRICS)
+        and all(n is None or type(n) is int and 0 <= n <= 100000 for n in counts)
+    )
+    pulse = before["pulse"]
+    refs = before["blockers"]
+    require(
+        pulse in (None, "Green", "Yellow", "Red", "Gray")
+        and counts[3] in (None, 0, 1)
+        and (pulse is None) == (counts[3] is None)
+        and isinstance(refs, list)
+        and all(isinstance(r, str) and re.fullmatch("[a-f0-9]{64}", r) for r in refs)
+        and len(set(refs)) == len(refs) <= (counts[2] or 0)
+    )
+    changes, gaps = [], []
+    comparable = False
+    for label, n, m in zip(METRICS, counts, after["counts"], strict=True):
+        if n is None or m is None:
+            when = (
+                "both weeks" if n is m else "prior week" if n is None else "this week"
+            )
+            gaps.append(f"{label} incomplete ({when})")
+        else:
+            if label == "Stale pulses" and (n or m):
+                continue
+            comparable = True
+            if n != m:
+                changes.append(f"{label} {n} → {m}")
+    if counts[3] == 1 or after["counts"][3] == 1:
+        gaps.append("Pulse rating comparison withheld (stale)")
+    elif pulse and after["pulse"] and pulse != after["pulse"]:
+        changes.append(f"Pulse {pulse} → {after['pulse']}")
+    repeated = len(set(refs) & set(after["blockers"]))
+    if repeated:
+        changes.append(
+            f"{repeated} barrier" + ("s" if repeated != 1 else "") + " in both reviews"
+        )
+    return changes, gaps, comparable
+
+
+def snapshot(accounts, scope, operator, previous=None, today=None, *, sample=False):
+    today = today or date.today()
+    require(
+        isinstance(accounts, list)
+        and accounts
+        and isinstance(scope, str)
+        and scope.strip()
+    )
+    aliases = load_alias_metadata()["export_aliases"]
+    selected, seen = {}, {}
+    identities = set()
+    for a in accounts:
+        name = a["account_name"]
+        require(isinstance(name, str) and name.strip() and name != "__all__")
+        if scope != "__all__" and name != scope:
+            continue
+        key = case_owner_key(name, aliases)
+        require(key not in selected)
+        identity = a.get("account_id") or a.get("savm_id")
+        if identity:
+            require(identity not in identities)
+            identities.add(identity)
+        owner = ExportScope(name, a, None, aliases)
+        for row in [
+            a.get("pulse"),
+            a.get("csone"),
+            *(a.get("plans") or []),
+            *(a.get("barriers") or []),
+            *((a.get("csone") or {}).get("recent_cases") or []),
+        ]:
+            if row is not None:
+                require(owner.owns(row, nested=True))
+                if row.get("account_id"):
+                    require(row["account_id"] == a.get("account_id"))
+        selected[key] = a
+    require(selected)
+    cohort = digest(
+        [
+            VERSION,
+            operator,
+            sample,
+            scope,
+            sorted(
+                (
+                    k,
+                    text(a.get("account_id")),
+                    text(a.get("savm_id")),
+                    text(a.get("owner_id")),
+                )
+                for k, a in selected.items()
+            ),
+        ]
+    )
+    by_key = {digest(k): summarize(a, today, seen) for k, a in selected.items()}
+    baseline = {
+        "version": VERSION,
+        "day": str(today),
+        "scope": cohort,
+        "accounts": {k: v["baseline"] for k, v in by_key.items()},
+    }
+    # Leave space for the checksum under the cockpit's 1 MB upload limit.
+    compact = len(json.dumps(baseline, separators=(",", ":"))) > BASELINE_LIMIT - 100
+    if compact:
+        for entry in baseline["accounts"].values():
+            entry["dates"] = None
+    checkpoint = {**baseline, "checksum": digest(baseline)}
+    old = None
+    comparable = changed = limited = 0
+    if previous is not None:
+        require(
+            isinstance(previous, dict)
+            and (sample or operator not in ("", "local", None))
+        )
+        old = dict(previous)
+        require(
+            old.pop("checksum") == digest(old)
+            and old["scope"] == cohort
+            and old["version"] == VERSION
+            and old["day"] == str(today - timedelta(days=7))
+            and old["accounts"].keys() == by_key.keys()
+        )
+        for k, v in by_key.items():
+            before, after = old["accounts"][k], v["baseline"]
+            changes, gaps, supported = weekly_findings(before, after)
+            compare_dates(before, v, today, changes, gaps)
+            gaps = list(dict.fromkeys(gaps))
+            comparable += supported
+            changed += bool(changes)
+            limited += bool(gaps)
+            if gaps:
+                v["rows"].insert(
+                    0,
+                    [
+                        v["name"],
+                        "Comparison gaps",
+                        " · ".join(gaps),
+                        "—",
+                        "Check source coverage before interpreting trends",
+                        old["day"],
+                    ],
+                )
+            if changes:
+                v["rows"].insert(
+                    0,
+                    [
+                        v["name"],
+                        "Weekly change",
+                        " · ".join(changes),
+                        "—",
+                        "Observed movement only",
+                        old["day"],
+                    ],
+                )
+    metrics = []
+    for i, label in enumerate(METRICS):
+        count = sum(v["counts"][i] for v in by_key.values())
+        full = all(v["baseline"]["counts"][i] is not None for v in by_key.values())
+        value = str(count) if full else (f"{count}+ observed" if count else "Unknown")
+        if (
+            old
+            and full
+            and all(v["counts"][i] is not None for v in old["accounts"].values())
+        ):
+            value += f" ({count - sum(v['counts'][i] for v in old['accounts'].values()):+d} vs prior)"
+        metrics.append([label, value])
+    ranked = sorted(by_key.values(), key=lambda v: (v["priority"][0], v["name"]))
+    decisions = [[v["name"], v["priority"][1]] for v in ranked]
+    comparison = "No prior week supplied"
+    if old:
+        summary = (
+            f"Changes or persistent barriers on {changed} of {comparable} comparable accounts"
+            if comparable
+            else "No comparable metrics"
+        )
+        comparison = f"Compared with {old['day']} · {summary}"
+        if limited:
+            comparison += f" · Accounts with comparison gaps: {limited}"
+    scope_label = (
+        f"{len(ranked)} selected accounts" if len(ranked) > 1 else ranked[0]["name"]
+    )
+    deadlines = sorted(row for v in ranked for row in v["deadlines"])
+    due_now = sum(row[0] == str(today) for row in deadlines)
+    limited_dates = sum(v["baseline"]["counts"][1] is None for v in ranked)
+    window = f"Observed next actions · {due_now} due today · {len(deadlines) - due_now} due in the next 7 days"
+    if limited_dates:
+        window += f" · Incomplete plan data on {limited_dates} " + (
+            "account" if limited_dates == 1 else "accounts"
+        )
+    result = {
+        "window": window,
+        "deadlines": deadlines,
+        "day": str(today),
+        "sample": sample,
+        "scope": ("Fictional · " if sample else "") + scope_label,
+        "comparison": comparison,
+        "metrics": metrics,
+        "decisions": decisions,
+        "rows": [row for v in ranked for row in v["rows"]],
+        "headers": HEADERS,
+        "note": f"Coverage warnings on {sum(v['limited'] for v in ranked)} of {len(ranked)} accounts. TAC age uses the source date. Weekly comparisons use complete activity counts or current ratings in both weeks. Stale pulse counts describe freshness only.",
+        "baseline": checkpoint,
+    }
+    if compact:
+        result["note"] += " Large book. Individual plan history omitted."
+        if len(json.dumps(checkpoint, separators=(",", ":"))) > BASELINE_LIMIT:
+            result["baseline"] = None
+            result["note"] += " Select fewer accounts to save a weekly baseline."
+    result["id"] = digest(result)[:16]
+    return result
+
+
+def manager_payload(body, operator):
+    import base64
+
+    from .manager_files import render
+
+    try:
+        require(
+            set(body)
+            <= {"audience", "sample", "scope", "accounts", "previous", "fmt", "id"}
+        )
+        require(body["audience"] == "manager_internal" and type(body["sample"]) is bool)
+        report = snapshot(
+            body["accounts"],
+            body["scope"],
+            operator,
+            body.get("previous"),
+            sample=body["sample"],
+        )
+        if "fmt" not in body:
+            return {"ok": True, "report": report}
+        require(body["id"] == report["id"] and body["fmt"] in ("docx", "xlsx", "pptx"))
+        data = render(report, body["fmt"])
+        return {
+            "ok": True,
+            "id": report["id"],
+            "file": base64.b64encode(data).decode("ascii"),
+        }
+    except ImportError:
+        return {
+            "ok": False,
+            "message": "Install the optional exports dependencies to generate Office files.",
+        }
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return {
+            "ok": False,
+            "message": "Check scope and baseline. Rebuild the internal review before exporting.",
+        }

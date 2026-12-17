@@ -1,0 +1,280 @@
+"""Fictional offline release feeds, with new keys for each test."""
+
+import base64
+import json
+import os
+import zipfile
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+import pytest
+import test_local_health as health_http
+
+from csconsole_myagent import release_check as rc
+from scripts import package_bundles, release_payload
+
+serve = health_http.serve
+post = health_http.post
+
+
+def signer(key, raw):
+    return rc.canonical(
+        {
+            k: base64.b64encode(v).decode()
+            for k, v in {"payload": raw, "signature": key.sign(rc.DOMAIN + raw)}.items()
+        }
+    )
+
+
+@pytest.fixture
+def feed(tmp_path, monkeypatch):
+    keys = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.ed25519")
+    key = keys.Ed25519PrivateKey.generate()
+    pub = key.public_key().public_bytes_raw()
+    root = tmp_path.resolve() / "sync"
+    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path.resolve()))
+    for k, v in {
+        "ROOT": str(root),
+        "KEY": pub.hex(),
+        "BUILD": "",
+        "CHANNEL": "stable",
+        "IDENTITY": "",
+    }.items():
+        monkeypatch.setenv("CONSOLEIQ_RELEASE_" + k, v)
+    client = rc.ReleaseCheck()
+    s = client.scope
+    folder = root / "ConsoleIQ" / "stable" / f"{s['system']}-{s['arch']}"
+    folder.mkdir(parents=True)
+    manifest = folder / "latest.json"
+    legacy = root / "latest.json"
+    legacy.write_bytes(b"other product")
+
+    def write(*, version="9.2.1", build=4, extra=None, changes=None):
+        label = {"linux": "Linux", "darwin": "Mac", "windows": "Windows"}[s["system"]]
+        package = folder / f"ConsoleIQ-{build}.zip"
+        prefix = f"ConsoleIQ-{label}-v{version}/"
+        with zipfile.ZipFile(package, "w") as z:
+            for name in ("uv.lock", "package-lock.json"):
+                z.writestr(prefix + name, name)
+            if extra:
+                z.writestr(prefix + extra, b"stop")
+        data = package.read_bytes()
+        m = dict(
+            s,
+            key_id=rc.digest(pub),
+            size=len(data),
+            sha256=rc.digest(data),
+            version=version,
+            build=build,
+            commit="a" * 40,
+            providers={"AdoptIQ": [4], "TACTrack": [5]},
+            locks={n: rc.digest(n.encode()) for n in ("uv.lock", "package-lock.json")},
+            notes="Fictional build <img src=x onerror=alert(1)>",
+            expires="2099-12-31",
+        )
+        m.update(changes or {})
+        manifest.write_bytes(signer(key, rc.canonical(m)))
+        return m
+
+    m = write()
+    yield SimpleNamespace(**locals())
+    assert legacy.read_bytes() == b"other product"
+
+
+def test_increasing_across_restart(feed):
+    assert feed.client.check()["status"] == "available"
+    feed.write(changes={"expires": "2099-11-30"})
+    assert rc.ReleaseCheck().check()["status"] == "available"
+    feed.write(changes={"commit": "b" * 40})
+    assert rc.ReleaseCheck().check() == {"status": "conflict"}
+    feed.write(build=3)
+    assert rc.ReleaseCheck().check() == {"status": "rollback"}
+    feed.write(build=5, version="9.1.0")
+    assert rc.ReleaseCheck().check() == {"status": "rollback"}
+    feed.write(build=5)
+    assert rc.ReleaseCheck().check()["build"] == "5"
+
+
+def test_installed_identity(feed):
+    m = feed.write(version=rc.__version__)
+    assert feed.client.check()["status"] == "compare"
+    identity = rc._validate(m, feed.s, feed.pub, datetime.now(UTC).date())
+    feed.client.config.update(BUILD="4", IDENTITY=identity)
+    assert feed.client.check()["status"] == "current"
+    feed.client.config.update(IDENTITY="f" * 64)
+    assert feed.client.check() == {"status": "conflict"}
+    feed.client.config.update(BUILD="5")
+    assert feed.client.check() == {"status": "rollback"}
+
+
+@pytest.mark.parametrize(
+    "changes,reason",
+    [
+        ({"product": "Other"}, "destination"),
+        ({"arch": "other"}, "destination"),
+        ({"system": "other"}, "destination"),
+        ({"channel": "preview"}, "destination"),
+        ({"key_id": "0" * 64}, "signature"),
+        ({"build": True}, "invalid"),
+        ({"expires": "2000-12-01"}, "expired"),
+        ({"version": "0.0.1"}, "rollback"),
+        ({"url": "foreign"}, "invalid"),
+        ({"notes": "bad\nnotice"}, "invalid"),
+        ({"size": 7}, "damaged"),
+        ({"sha256": "b" * 64}, "damaged"),
+        ({"providers": {}}, "providers"),
+        (
+            {"locks": dict.fromkeys(["uv.lock", "package-lock.json"], "1" * 64)},
+            "damaged",
+        ),
+    ],
+)
+def test_bad_release(feed, changes, reason):
+    feed.write(changes=changes)
+    assert feed.client.check() == {"status": reason}
+    assert not feed.client.directory.exists()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "../outside",
+        "csconsole_myagent/_bundled_secrets.py",
+        "cs_key.enc",
+        "vendor/bundle.whl",
+        "runs/info",
+        "ledger.json",
+    ],
+)
+def test_archive_policy(feed, extra):
+    feed.write(extra=extra)
+    assert feed.client.check() == {"status": "archive"}
+
+
+def test_signature_wrong_pin_duplicates_missing_and_damage(feed):
+    feed.client.config.update(KEY="a" * 64)
+    assert feed.client.check() == {"status": "signature"}
+    feed.client.config.update(KEY=feed.pub.hex())
+    raw = rc.canonical(feed.m)
+    feed.manifest.write_bytes(signer(feed.key, b'{"build":4,' + raw[1:]))
+    assert feed.client.check() == {"status": "invalid"}
+    feed.manifest.write_bytes(b"x" * 32769)
+    assert feed.client.check() == {"status": "size"}
+    feed.manifest.unlink()
+    assert feed.client.check() == {"status": "unavailable"}
+    feed.write()
+    package = feed.folder / "ConsoleIQ-4.zip"
+    package.write_bytes(b"partial")
+    assert feed.client.check() == {"status": "damaged"}
+    assert not feed.client.directory.exists()
+    with feed.client.lock:
+        assert feed.client.check() == {"status": "busy"}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX link fixtures")
+@pytest.mark.parametrize("name", ["latest.json", "ConsoleIQ-4.zip", "folder"])
+def test_symlink(feed, name):
+    original = feed.folder if name == "folder" else feed.folder / name
+    outside = feed.root / "elsewhere"
+    original.rename(outside)
+    original.symlink_to(outside)
+    assert feed.client.check() == {"status": "unsafe_path"}
+
+
+def test_actual_login_free_bundles(feed, tmp_path):
+    bundles = package_bundles.package_bundles(
+        out_dir=tmp_path / "out", with_read_login=False
+    )
+    for platform, path in bundles.items():
+        system = "darwin" if platform == "mac" else "windows"
+        raw, identity = release_payload.prepare(
+            path.resolve(),
+            system=system,
+            arch="arm64",
+            channel="stable",
+            build=10,
+            key=feed.pub,
+            expires="2099-12-31",
+            notes="Fiction",
+            commit="b" * 40,
+        )
+        assert len(identity) == 64
+        folder = feed.root / "ConsoleIQ" / "stable" / (system + "-arm64")
+        folder.mkdir(exist_ok=True)
+        (folder / "latest.json").write_bytes(signer(feed.key, raw))
+        (folder / "ConsoleIQ-10.zip").write_bytes(path.read_bytes())
+        client = rc.ReleaseCheck()
+        client.scope.update(system=system, arch="arm64")
+        client.config.update(BUILD="10", IDENTITY=identity)
+        assert client.check()["status"] == "current"
+
+
+def test_api_startup_only(feed, serve, monkeypatch):
+    path = "/api/release-check"
+    srv = serve()
+    monkeypatch.delenv("CONSOLEIQ_RELEASE_ROOT")
+    assert post(srv, {}, path=path)[1]["status"] == "available"
+    assert post(srv, {"channel": "preview"}, path=path)[0] == 403
+    assert post(srv, {}, path=path, token=False)[0] == 403
+    assert post(serve(), {}, path=path)[1]["status"] == "disabled"
+    assert post(serve("0"), {}, path=path)[0] == 403
+    assert feed.m["sha256"] not in json.dumps(post(srv, {})[1])
+    assert srv._browser_host is None
+
+
+@pytest.mark.skipif(os.getenv("CONSOLEIQ_TEST_GUIDED") != "1", reason="Opt-in Chromium")
+def test_release_ui(feed, serve):
+    from playwright.sync_api import expect, sync_playwright
+
+    srv = serve()
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.getenv("CHROME_PATH"), chromium_sandbox=True)
+        page = browser.new_page(viewport={"width": 1200, "height": 960})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(error))
+        page.goto(f"http://127.0.0.1:{srv.server_port}/?tab=draft")
+        page.wait_for_load_state("networkidle")
+        page.click("#btn-status-menu")
+        page.locator("[data-local-health]:visible").click()
+        panel = page.locator("#health-dialog")
+        result = panel.locator(".health-result")
+        expect(result).to_contain_text("Nothing will be installed")
+        assert not (feed.client.directory / "release-check.sqlite3").exists()
+        button = panel.get_by_role("button", name="Check for updates")
+        button.click()
+        expect(result).to_contain_text("Update available")
+        expect(result).to_contain_text(feed.m["notes"])
+        expect(result).to_contain_text("does not verify the running files")
+        assert result.locator("img,a").count() == 0
+        page.set_viewport_size({"width": 390, "height": 740})
+        assert panel.locator(".modal-body").evaluate(
+            "el=>el.scrollWidth<=el.clientWidth+1"
+        )
+        feed.manifest.unlink()
+        button.click()
+        expect(result).to_contain_text("synced locally")
+        expect(result).not_to_contain_text("Update available")
+        assert not errors and srv._browser_host is None
+        browser.close()
+
+
+def test_clock_rollback(feed, monkeypatch):
+    from datetime import date
+
+    monkeypatch.setattr(rc, "_today", lambda: date(2030, 1, 2))
+    assert feed.client.check()["status"] == "available"
+    monkeypatch.setattr(rc, "_today", lambda: date(2030, 1, 1))
+    assert feed.client.check() == {"status": "clock"}
+
+
+def test_signed_duplicate_lock_and_changed_archive(feed):
+    feed.write(extra="UV.LOCK")
+    assert feed.client.check() == {"status": "archive"}
+    m = feed.write(extra="notes.txt")
+    archive = feed.folder / "ConsoleIQ-4.zip"
+    data = archive.read_bytes().replace(b"stop", b"oops")
+    archive.write_bytes(data)
+    m["sha256"] = rc.digest(data)
+    feed.manifest.write_bytes(signer(feed.key, rc.canonical(m)))
+    assert feed.client.check() == {"status": "archive"}

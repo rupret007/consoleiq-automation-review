@@ -1,0 +1,218 @@
+"""Optional internal Office files. All figures and narrative come from the displayed review."""
+
+from io import BytesIO
+from textwrap import wrap
+
+NAVY = "12304B"
+TEAL = "00756D"
+PALE = "EBF5F6"
+
+
+def stamp(report):
+    return (
+        "FICTIONAL   /   " if report["sample"] else ""
+    ) + f"INTERNAL   /   {report['day']}   /   {report['id']}"
+
+
+def word(report, output):
+    from docx import Document
+    from docx.shared import Inches, Pt, RGBColor
+
+    doc = Document()
+    section = doc.sections[0]
+    section.left_margin = section.right_margin = Inches(0.8)
+    section.top_margin = section.bottom_margin = Inches(0.85)
+    section.header.paragraphs[0].text = stamp(report)
+    section.footer.paragraphs[
+        0
+    ].text = "Customer success   /   Internal manager review   /   Verify current status with the account owner"
+    doc.styles["Normal"].font.size = Pt(10)
+    doc.styles["Normal"].font.color.rgb = RGBColor.from_string(NAVY)
+    doc.add_heading("Where does the team need help?", 0)
+    doc.add_paragraph(report["scope"] + "   ·   " + report["comparison"])
+    table = doc.add_table(rows=0, cols=2)
+    table.style = "Light Shading Accent 1"
+    for label, value in report["metrics"]:
+        left, right = table.add_row().cells
+        left.text = label
+        right.text = value
+    doc.add_heading("Review first", 1)
+    for name, ask in report["decisions"][:3]:
+        p = doc.add_paragraph()
+        p.add_run(name[:70] + "   ").bold = True
+        p.add_run(ask if len(ask) <= 150 else ask[:149] + "…")
+    doc.add_paragraph(report["note"])
+    doc.add_page_break()
+    doc.add_heading("Upcoming actions", 1)
+    doc.add_paragraph(report["window"])
+    for day, name, action, owner, plan, source in report["deadlines"]:
+        p = doc.add_paragraph()
+        p.add_run(f"{day} · {name}").bold = True
+        p.add_run(f" · {action}\nAction owner · {owner} · {plan} · {source}")
+    doc.add_heading("Account evidence", 0)
+    for name, ask in report["decisions"]:
+        doc.add_heading(name, 1)
+        doc.add_paragraph(ask)
+        for account, kind, title, owner, detail, ref in report["rows"]:
+            if account != name:
+                continue
+            p = doc.add_paragraph()
+            p.paragraph_format.keep_with_next = True
+            p.add_run(kind.upper() + "   ").font.color.rgb = RGBColor.from_string(TEAL)
+            p.add_run(title).bold = True
+            doc.add_paragraph(f"{detail}\nOwner · {owner}     Source · {ref}")
+    doc.save(output)
+
+
+def excel(report, output):
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    book = Workbook()
+    book.remove(book.active)
+    for title, headers, widths, rows in [
+        (
+            "Review",
+            ["Measure", "Result"],
+            [36, 78],
+            [
+                *report["metrics"],
+                ["Upcoming actions", report["window"]],
+                ["Scope", report["scope"]],
+                ["Comparison", report["comparison"]],
+                ["Coverage", report["note"]],
+            ],
+        ),
+        ("Decisions", ["Account", "Review with owner"], [40, 92], report["decisions"]),
+        (
+            "Upcoming",
+            ["Due", "Account", "Action", "Action owner", "Plan", "Reference"],
+            [18, 35, 44, 30, 44, 35],
+            report["deadlines"],
+        ),
+        ("Evidence", report["headers"], [35, 20, 44, 27, 64, 35], report["rows"]),
+    ]:
+        ws = book.create_sheet(title)
+        ws.sheet_view.showGridLines = False
+        ws.freeze_panes = "B3"
+        end = get_column_letter(len(headers))
+        ws.merge_cells(f"A1:{end}1")
+        ws["A1"] = stamp(report)
+        ws["A1"].font = Font(bold=True, color=NAVY)
+        ws.row_dimensions[1].height = 24
+        for col, width in enumerate(widths, 1):
+            ws.column_dimensions[get_column_letter(col)].width = width
+        for i, row in enumerate([headers, *rows], 2):
+            lines = 1
+            for j, value in enumerate(row, 1):
+                cell = ws.cell(i, j)
+                cell.value = value
+                cell.data_type = "s"
+                cell.alignment = Alignment(wrap_text=True, vertical="center")
+                cell.fill = PatternFill(
+                    "solid", fgColor=NAVY if i == 2 else PALE if i % 2 else "FFFFFF"
+                )
+                cell.font = Font(
+                    name="Calibri",
+                    size=11,
+                    bold=i == 2,
+                    color="FFFFFF" if i == 2 else NAVY,
+                )
+                lines = max(lines, len(wrap(value, max(10, widths[j - 1] - 5))))
+            ws.row_dimensions[i].height = min(405, 18 * lines + 10)
+        ws.auto_filter.ref = f"A2:{end}{ws.max_row}"
+    book.save(output)
+
+
+def slides(report, output):
+    from pptx import Presentation
+    from pptx.dml.color import RGBColor
+    from pptx.util import Inches, Pt
+
+    deck = Presentation()
+    deck.slide_width, deck.slide_height = Inches(13.33), Inches(7.5)
+
+    def label(x, y, w, h, value, size, color=NAVY, bold=False):
+        shape = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
+        frame = shape.text_frame
+        frame.word_wrap = True
+        frame.auto_size = None
+        frame.text = value
+        for para in frame.paragraphs:
+            para.font.name = "Calibri"
+            para.font.size = Pt(size)
+            para.font.bold = bold
+            para.font.color.rgb = RGBColor.from_string(color)
+
+    def page(title):
+        nonlocal slide
+        slide = deck.slides.add_slide(deck.slide_layouts[6])
+        label(0.6, 0.22, 12, 0.4, stamp(report), 13, TEAL, True)
+        label(0.6, 0.77, 12, 0.75, title, 30, NAVY, True)
+        label(
+            0.6,
+            6.87,
+            12,
+            0.4,
+            "CUSTOMER SUCCESS     /     MANAGER REVIEW                                         "
+            + str(len(deck.slides)),
+            12,
+            TEAL,
+            True,
+        )
+
+    slide = None
+    page("Where does the team need help?")
+    label(
+        0.6, 1.55, 12, 0.6, report["scope"][:65] + "   ·   " + report["comparison"], 16
+    )
+    for i, (metric, value) in enumerate(report["metrics"]):
+        x = 0.6 + i * 3.08
+        label(x, 2.33, 3, 0.45, metric, 16, TEAL, True)
+        label(x, 2.83, 3, 0.95, value, 18, NAVY, True)
+    for i, (name, ask) in enumerate(report["decisions"][:3]):
+        line = name + "   /   " + ask
+        label(
+            0.6,
+            3.83 + i * 0.73,
+            12,
+            0.74,
+            line if len(line) <= 100 else line[:99] + "…",
+            16,
+        )
+    label(0.6, 6.18, 12, 0.67, report["note"], 13, TEAL)
+
+    def section(name, lines):
+        y = 8
+        for kind, entry in lines:
+            parts = wrap(entry, 68)
+            for index in range(0, len(parts), 4):
+                chunk = parts[index : index + 4]
+                height = 0.36 * len(chunk) + 0.32
+                if y + height > 6.76:
+                    page(name if len(name) <= 44 else name[:43] + "…")
+                    y = 1.78
+                label(0.6, y, 2.15, height, kind, 15, TEAL, True)
+                label(2.85, y, 9.85, height, "\n".join(chunk), 15)
+                y += height
+
+    upcoming = [("Observed", report["window"])]
+    for day, name, action, owner, plan, source in report["deadlines"]:
+        upcoming.append(
+            (day, f"{name} · {action} · Action owner {owner} · {plan} · {source}")
+        )
+    section("Upcoming actions", upcoming)
+    for name, ask in report["decisions"]:
+        lines = [("Decision", ask)]
+        for account, kind, title, owner, detail, ref in report["rows"]:
+            if account == name:
+                lines.append((kind, f"{title} · {detail} · Owner {owner} · {ref}"))
+        section(name, lines)
+    deck.save(output)
+
+
+def render(report, fmt):
+    output = BytesIO()
+    {"docx": word, "xlsx": excel, "pptx": slides}[fmt](report, output)
+    return output.getvalue()

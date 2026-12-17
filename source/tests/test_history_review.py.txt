@@ -1,0 +1,119 @@
+from dataclasses import replace
+from datetime import date, timedelta
+from unittest.mock import Mock
+
+import pytest
+
+from csconsole_myagent.formats import StoredAccount, StoredPlan, StoredPulse
+from csconsole_myagent.history_review import (
+    Binding,
+    History,
+    Observation,
+    fictional_review,
+    review,
+)
+from scripts.guided_browser import Host
+
+DAY = date(2026, 12, 14)
+LINK = Binding("one", "Example", "plan")
+ROW = Observation("one", "700000111", "example-ref", DAY, "Training", "Open")
+DATA = History("one", DAY, True, (ROW,))
+
+
+def combine(reader, stored=None, links=(LINK,), other=None):
+    return review(
+        stored
+        or StoredAccount("Example", plans=[StoredPlan("Example", record_id="plan")]),
+        selected_id="one",
+        authorized=links,
+        warehouse_as_of=DAY,
+        today=DAY,
+        readers={"TACTrack": reader, "AdoptIQ": other},
+    )
+
+
+def test_three_sources_one_case_no_silent_resolution():
+    result = fictional_review()
+    assert result["pulse"] == "Yellow"
+    (case,) = result["cases"]
+    assert case["review_differences"]
+    assert [(o["source"], o["status"]) for o in case["observations"]] == [
+        ("AdoptIQ", "Open"),
+        ("TACTrack", "Closed"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "links",
+    [
+        (),
+        (LINK, LINK),
+        (replace(LINK, account_id="other"),),
+        (LINK, Binding("two", "Example", "other")),
+        (LINK, Binding("two", "Other", "plan")),
+    ],
+)
+def test_ambiguous_binding_never_reads(links):
+    reader = Mock()
+    with pytest.raises(ValueError):
+        combine(reader, links=links)
+    reader.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"plans_truncated": True},
+        {"barriers_truncated": True},
+        {"pulse": StoredPulse("Another")},
+        {"account_name": "Similar"},
+        {"plans": []},
+    ],
+)
+def test_partial_or_wrong_account(changes):
+    reader = Mock()
+    with pytest.raises(ValueError):
+        combine(
+            reader,
+            stored=replace(
+                StoredAccount(
+                    "Example", plans=[StoredPlan("Example", record_id="plan")]
+                ),
+                **changes,
+            ),
+        )
+    reader.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        replace(DATA, complete=False),
+        replace(DATA, account_id="other"),
+        replace(DATA, rows=(ROW, ROW)),
+        replace(DATA, rows=(replace(ROW, account_id="other"),)),
+        replace(DATA, rows=(replace(ROW, observed=DAY + timedelta(days=1)),)),
+    ],
+)
+def test_quarantine_one_source_without_losing_other(bad):
+    result = combine(lambda key: bad, other=lambda key: DATA)
+    assert result["sources"]["TACTrack"] == "Unavailable or incomplete"
+    (row,) = result["cases"][0]["observations"]
+    assert row["source"] == "AdoptIQ" and row["reference"] == "example-ref"
+
+
+def test_outage_and_provider_exclusive_case():
+    result = combine(
+        lambda key: DATA, other=Mock(side_effect=OSError("private-marker"))
+    )
+    assert "private-marker" not in str(result)
+    assert result["cases"][0]["sr"] == ROW.sr
+    assert result["sources"]["AdoptIQ"] == "Unavailable or incomplete"
+
+
+def test_example_rejects_external_scope_and_never_starts_browser():
+    host = Host("standalone_cockpit")
+    assert not host.handle({"action": "history_example", "account": "other"})["ok"]
+    assert host.handle({"action": "history_example"})["example"] == fictional_review()
+    assert host.active is None

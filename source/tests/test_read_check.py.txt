@@ -1,0 +1,381 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def check(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CONSOLEIQ_BROWSER_MODE", "read")
+    monkeypatch.setattr(g.kit, "REAL_HOME", tmp_path / "work")
+    monkeypatch.setattr(g.browser_transport, "specs", {})
+    monkeypatch.setattr(g.browser_transport, "server", lambda *a, **kw: nullcontext())
+    tab = Mock()
+    monkeypatch.setattr(g, "ControlledTab", lambda *a: tab)
+    data = g.generate_fictional_accounts.build_account(
+        "acme",
+        1,
+        1,
+        1226,
+        date.fromisoformat(START["start"]),
+        date.fromisoformat(START["end"]),
+    )
+    monkeypatch.setattr(g.validator, "SANDBOX_ACCOUNT_NAME", data["account"])
+    monkeypatch.setattr(g.validator, "SANDBOX_ACCOUNT_ID", SECRET)
+    packet = data["packet"]["customer_evidence_packet"]
+    packet["account_context"]["account_id"] = SECRET
+    base = data["baseline"]
+    base.update(account_id=SECRET, complete=True, truncated=False, plans=[], barriers=[], pulses=[])
+
+    def prepare(room, text, fresh):
+        tab.room = room
+        tab.probe.return_value = {"text": text}
+        return tab.probe.return_value
+
+    def dispatch(expected):
+        assert expected["text"].startswith("Read-only")
+        fence = chr(96) * 3
+        reply = (
+            fence + "json\n" + json.dumps(data["packet"]) + "\n" + fence
+            if tab.room == "read"
+            else json.dumps(base)
+        )
+        return {"turns": [(reply, [])]}
+
+    tab.prepare.side_effect = prepare
+    tab.dispatch.side_effect = dispatch
+    host = g.Host("standalone_cockpit")
+    try:
+        yield host, tab, packet, base
+    finally:
+        host.close()
+    assert not (tmp_path / "work").exists()
+
+
+def approve(host, r, **changes):
+    return host.handle(
+        dict(
+            {
+                "action": "approve",
+                "session": r["session"],
+                "account": r["account"],
+                "approval": r["approval"],
+            },
+            **changes,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "fault,code",
+    [
+        ("ok", "Both replies validated"),
+        ("wrong", "PACKET_IDENTITY"),
+        ("short", "PACKET_COVERAGE"),
+        ("period", "PACKET_WINDOW"),
+        ("count", "PACKET_COUNTS"),
+        ("empty", "EMPTY"),
+        ("foreign", "BASELINE"),
+        ("partial", "BASELINE"),
+        ("partial_card", "BASELINE"),
+        ("linked_card", "BASELINE"),
+        ("changed", "EDITOR"),
+        ("expired", "APPROVAL"),
+        ("change_mode", "APPROVAL"),
+        ("error", "READ"),
+    ],
+)
+def test_stops_before_planning(check, fault, code):
+    host, tab, packet, base = check
+    r = host.handle(START)
+    folder = host.active.run
+    assert r["phase"] == "connect"
+    first = approve(host, r)
+    assert not tab.prepare.called
+    r = approve(host, first)
+    assert not approve(host, first)["ok"]
+    assert not tab.dispatch.called
+    if fault == "wrong":
+        packet["account_context"]["account_id"] = "other"
+    elif fault == "short":
+        packet["coverage"]["truncated"] = True
+    elif fault == "period":
+        packet["reporting_period"]["end"] = START["start"]
+    elif fault == "count":
+        packet["coverage"]["cases_read"] = -1
+    elif fault == "empty":
+        packet["interactions"] = []
+        packet["coverage"]["interactions_read"] = 0
+    elif fault == "foreign":
+        base["account_id"] = "other"
+    elif fault == "partial":
+        base["complete"] = False
+    elif fault in ("partial_card", "linked_card"):
+        original = tab.dispatch.side_effect
+        base["complete"] = fault == "linked_card"
+
+        def card_reply(expected):
+            if tab.room == "read":
+                return original(expected)
+            lines = ["Account Baseline"]
+            for key, value in base.items():
+                text = value if isinstance(value, str) else json.dumps(value)
+                lines.append(f"{key.replace('_', ' ').title()}: {text}")
+            links = ["https://example.invalid/next"] if base["complete"] else []
+            return {"turns": [("\n".join(lines), links)]}
+
+        tab.dispatch.side_effect = card_reply
+    elif fault == "changed":
+        tab.probe.return_value = {"text": SECRET}
+    elif fault == "expired":
+        host.active.expires = 0
+    elif fault == "error":
+        tab.dispatch.side_effect = g.Stop(SECRET)
+    r = approve(host, r, **({"compose": True} if fault == "change_mode" else {}))
+    if not r.get("terminal"):
+        assert r["phase"] == "paste_baseline"
+        r = approve(host, r)
+        assert tab.prepare.call_args.args[::2] == ("write", True)
+        assert tab.dispatch.call_count == 1
+        r = approve(host, r)
+    assert r["terminal"] and r["ok"] == (fault == "ok"), r
+    assert code in r["report"] and SECRET not in json.dumps(r)
+    assert not host.active and not folder.exists()
+    assert tab.dispatch.call_count == (
+        0
+        if code in ("EDITOR", "APPROVAL")
+        else 2
+        if code == "BASELINE" or fault == "ok"
+        else 1
+    )
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"operation": "pulse"},
+        {"compose": True},
+        {"mode": "plan"},
+        {"resume": "prior"},
+        {"preflight": 1},
+        {"end": "2027-01-09"},
+    ],
+)
+def test_reject_mixed_start(check, extra):
+    host, tab, *_ = check
+    assert not host.handle({**START, **extra})["ok"]
+    assert not g.Host("cursor_agent_hub").handle(START)["ok"]
+    assert not tab.open.called
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "{}",
+        " \r\n{}\t",
+        "~~~json\n{}\n~~~",
+        "~~~JSON  \r\n{}\r\n~~~",
+        "~~~Json\n{}\n  ~~~",
+    ],
+)
+def test_strict_baseline_transport_layouts(check, layout):
+    _, _, _, base = check
+    base["products"] = ["Café " + chr(96) * 3]
+    text = layout.replace("~~~", chr(96) * 3).format(json.dumps(base, indent=2))
+    assert (
+        g.cockpit_plan.read_baseline(text, base["account"], SECRET)["products"]
+        == base["products"]
+    )
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "{}{}",
+        "Here is the data\n~~~json\n{}\n~~~",
+        "~~~js\n{}\n~~~",
+        "~~~json5\n{}\n~~~",
+        "~~~json\n{}",
+        "~~~json\n{}\n~~~\nDone",
+        "[{}]",
+        "{} trailing",
+        '{"a":0,}',
+        '{"bad":NaN}',
+        '{"bad":Infinity}',
+        '{"bad":1e999}',
+        '{"bad":"\\ud800"}',
+        '{"outer":{"a":1,"a":2}}',
+        '{"plans":',
+    ],
+)
+def test_bad_wire_data_is_never_extracted(check, layout):
+    _, _, _, base = check
+    raw = json.dumps(base)
+    text = layout.replace("~~~", chr(96) * 3).replace("{}", raw)
+    if layout.startswith(('{"bad"', '{"outer"')):
+        text = raw[:-1] + "," + text[1:]
+    with pytest.raises(g.cockpit_plan.BaselineStop) as caught:
+        g.cockpit_plan.read_baseline(text, base["account"], SECRET)
+    assert caught.value.code == "BASELINE_FORMAT" and SECRET not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "code,change",
+    [
+        ("FORMAT", None),
+        ("IDENTITY", {"account": "Different"}),
+        ("COVERAGE", {"complete": 1}),
+        ("COVERAGE", {"truncated": True}),
+        ("CATALOG", {"templates": []}),
+        ("CATALOG", {"owned_products": "Unknown"}),
+        ("FIELDS", {"pulses": [{"account_id": "Different"}]}),
+        ("FIELDS", {"plans": [None]}),
+        ("IDS", {"plans": [{"record_id": SECRET}] * 2}),
+        ("IDS", {"plans": [{"record_id": ["bad"]}]}),
+    ],
+)
+def test_read_check_identifies_failure_without_leaking_or_retrying(check, code, change):
+    host, tab, _, base = check
+    result = host.handle(START)
+    folder = host.active.run
+    for phase in ("connect", "paste_evidence", "evidence", "paste_baseline"):
+        assert result["phase"] == phase
+        result = approve(host, result)
+    assert result["phase"] == "baseline"
+    if change is None:
+        tab.dispatch.side_effect = lambda _: {
+            "turns": [("| Account | " + SECRET + " |", [])]
+        }
+    else:
+        base.update(change)
+    stop = approve(host, result)
+    assert stop["terminal"] and not stop["ok"]
+    key = "BASELINE_" + code
+    assert (
+        key in stop["report"] and g.cockpit_plan.BASELINE_HINTS[key] in stop["message"]
+    )
+    assert "Writes untested" in stop["report"] and SECRET not in json.dumps(stop)
+    assert not host.active and not folder.exists()
+    assert not approve(host, result)["ok"] and tab.dispatch.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "change,code",
+    [
+        (lambda p: p.pop("account_context"), "PACKET_IDENTITY"),
+        (lambda p: p["interactions"][0].update(account_id="other"), "PACKET_IDENTITY"),
+        (lambda p: p.update(reporting_period=[]), "PACKET_WINDOW"),
+        (lambda p: p["interactions"][0].update(date="2026-12-14"), "PACKET_WINDOW"),
+        (lambda p: p["interactions"][0].update(date="2026-02-30"), "PACKET_WINDOW"),
+        (lambda p: p.pop("coverage"), "PACKET_COVERAGE"),
+        (lambda p: p["coverage"].pop("truncated"), "PACKET_COVERAGE"),
+        (lambda p: p["coverage"].update(truncated=0), "PACKET_COVERAGE"),
+        (lambda p: p["coverage"].update(interactions_read=True), "PACKET_COUNTS"),
+        (lambda p: p["coverage"].update(cases_read="1"), "PACKET_COUNTS"),
+        (lambda p: p["coverage"].pop("cases_read"), "PACKET_COUNTS"),
+        (lambda p: p["coverage"].update(issues_evaluated=False), "PACKET_COUNTS"),
+        (lambda p: p.update(interactions=[None]), "PACKET_FIELDS"),
+        (lambda p: p.pop("active_cases"), "PACKET_FIELDS"),
+        (lambda p: p.update(barrier_candidates={}), "PACKET_FIELDS"),
+        (lambda p: p.update(extra=float("inf")), "PACKET_FORMAT"),
+    ],
+)
+def test_evidence_failure_before_account_lookup(check, change, code):
+    host, tab, packet, _ = check
+    change(packet)
+    ready = approve(host, approve(host, host.handle(START)))
+    result = approve(host, ready)
+    assert result["terminal"] and not result["ok"]
+    assert code in result["report"] and g.PACKET_HINTS[code] in result["message"]
+    assert SECRET not in json.dumps(result)
+    assert host.active is None and tab.dispatch.call_count == tab.prepare.call_count == 1
+    assert not approve(host, ready)["ok"] and tab.dispatch.call_count == 1
+
+
+@pytest.mark.parametrize("boundary", ["start", "end"])
+def test_exact_evidence_envelope_and_inclusive_dates(check, boundary):
+    _, _, packet, _ = check
+    packet["interactions"][0]["date"] = START[boundary]
+    obj = {"customer_evidence_packet": packet}
+    args = (packet["account_context"]["account_name"], SECRET, START["start"], START["end"])
+    raw = json.dumps(obj)
+    fence = chr(96) * 3
+    text = fence + "JSON\r\n" + raw + "\r\n" + fence
+    assert g.exact_packet(text, *args) == obj
+    for invalid in (
+        raw, text + text, SECRET + text, text + SECRET,
+        text.replace('"account_id":', '"account_id": "other", "account_id":', 1),
+        text.replace('"coverage":', '"x": 1e999, "coverage":', 1),
+        text.replace('"coverage":', '"x": "\\ud800", "coverage":', 1),
+    ):
+        with pytest.raises(g.PacketStop) as exc:
+            g.exact_packet(invalid, *args)
+        assert exc.value.code == "PACKET_FORMAT" and SECRET not in str(exc.value)
+
+
+@pytest.mark.parametrize("event", ["timer", "cancel", "sign_in", "baseline", "packet", "pass"])
+def test_read_handoff_scope_and_lifetime(check, monkeypatch, event):
+    from csconsole_myagent.local_health import LocalHealth
+
+    host, tab, packet, baseline = check
+    health = LocalHealth(True)
+    turn = approve(host, approve(host, host.handle(START)))
+    assert host.latest_read() is None
+    if event == "timer":
+        host.expire("stale")
+        assert host.active and host.latest_read() is None
+        host.expire(turn["approval"])
+        expected = "EXPIRED"
+    elif event == "cancel":
+        host.handle({"action": "cancel", "session": turn["session"]})
+        expected = "CANCELLED"
+    else:
+        if event == "sign_in":
+            tab.dispatch.side_effect = g.SignInRequired(SECRET)
+        elif event == "packet":
+            packet["coverage"]["truncated"] = True
+        elif event == "baseline":
+            baseline["complete"] = False
+        result = approve(host, turn)
+        if not result.get("terminal"):
+            result = approve(host, approve(host, result))
+        expected = {"sign_in": "SIGN_IN", "packet": "PACKET_COVERAGE",
+                    "baseline": "BASELINE_COVERAGE", "pass": "Both replies validated"}[event]
+        assert host.latest_read() == {k: result[k] for k in ("message","report")}
+    assert not host.active
+    calls = tab.dispatch.call_count
+    assert calls == (0 if event in ("timer","cancel") else 2 if event in ("pass","baseline") else 1)
+    view = health.snapshot((None,None), host)
+    assert expected in view["last_read"]["report"]
+    assert SECRET not in json.dumps(view)
+    assert expected not in json.dumps(view["support"])
+    with host.lock:
+        assert host.latest_read() is None
+    assert not approve(host, turn)["ok"]
+    assert tab.dispatch.call_count == calls
+    if event == "pass":
+        clock = g.time.monotonic()
+        monkeypatch.setattr(g.time, "monotonic", lambda: clock + 901)
+        assert host.latest_read() is None
+    elif event == "timer":
+        host.close()
+        assert host.latest_read() is None
+    else:
+        assert host.handle(START)["ok"]
+        assert host.latest_read() is None

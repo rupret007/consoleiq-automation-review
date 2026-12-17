@@ -1,0 +1,252 @@
+"""Operator-requested workstation checks. No account lookup, browser launch or event log."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+import stat
+import threading
+import time
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+from . import __version__, source_status
+
+# Only these keys and literal values can leave the workstation via the support file.
+SUPPORT = {
+    "build": ("aligned", "mismatch", "unverified"),
+    "warehouse": ("detected", "missing"),
+    "office": ("detected", "incomplete"),
+    "registry": ("disabled", "validated", "check_mapping"),
+    "adoptiq": ("disabled", "within_30_days", "over_30_days", "check_file"),
+    "tactrack": ("disabled", "within_30_days", "over_30_days", "check_file"),
+    "mode": ("rehearsal", "read", "sandbox"),
+    "browser_kit": ("detected", "incomplete"),
+    "controller": ("busy", "not_held", "not_initialized", "unsupported"),
+    "profile": ("restricted", "check_access", "not_initialized", "unsupported"),
+}
+ACTIVITY = ("history", "ledger", "review", "office_file")
+
+
+def support_file(values):
+    return {
+        "schema": "consoleiq-local-1",
+        "version": __version__
+        if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", __version__)
+        else "unknown",
+        "checks": {
+            key: next((item for item in options if item == values.get(key)), "unknown")
+            for key, options in SUPPORT.items()
+        },
+    }
+
+
+def _build():
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        if version("csconsole-myagent") != __version__:
+            return "mismatch"
+    except PackageNotFoundError:
+        return "unverified"
+    root = Path(__file__).resolve().parents[1]
+    if not (root / "pyproject.toml").is_file():
+        return "unverified"
+    import tomllib
+
+    from .history_sources import _bytes
+
+    project = tomllib.loads(_bytes(root / "pyproject.toml", 131072).decode())["project"]
+    lock = tomllib.loads(_bytes(root / "uv.lock", 4194304).decode())
+    locked = [p["version"] for p in lock["package"] if p["name"] == "csconsole-myagent"]
+    return (
+        "aligned"
+        if project["name"] == "csconsole-myagent"
+        and project["version"] == __version__
+        and locked == [__version__]
+        else "mismatch"
+    )
+
+
+def _registry(config, today):
+    from .history_sources import MAX_BYTES, Registry
+
+    if not any(config):
+        return dict.fromkeys(("registry", "adoptiq", "tactrack"), "disabled")
+    try:
+        registry = Registry.load(*config, today)
+    except (
+        OSError,
+        ValueError,
+        AttributeError,
+        KeyError,
+        TypeError,
+        RecursionError,
+        RuntimeError,
+    ):
+        return {"registry": "check_mapping"}
+    result = {"registry": "validated", "adoptiq": "disabled", "tactrack": "disabled"}
+    for source in registry.sources:
+        key = source.provider.lower()
+        result[key] = "check_file"
+        path = source.directory / "corpus.db.enc"
+        try:
+            info = path.lstat()
+            if (
+                path.resolve(strict=True) == path
+                and stat.S_ISREG(info.st_mode)
+                and 0 < info.st_size <= MAX_BYTES
+            ):
+                result[key] = (
+                    "over_30_days"
+                    if (today - source.as_of).days > 30
+                    else "within_30_days"
+                )
+        except (OSError, RuntimeError):
+            continue
+    return result
+
+
+def _profile(base):
+    if os.name != "posix":
+        return "unsupported"
+    for path in (base, base / "browser-profile"):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return "not_initialized"
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o700
+        ):
+            return "check_access"
+    return "restricted"
+
+
+def _controller(base, host):
+    if host is not None and (host.lock.locked() or host.active is not None):
+        return "busy"
+    if os.name != "posix":
+        return "unsupported"
+    import fcntl
+
+    lock = base / ".browser.lock"
+    try:
+        if base.is_symlink() or not stat.S_ISREG(lock.lstat().st_mode):
+            return "unknown"
+        fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return "not_initialized"
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return "unknown"
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "busy"
+        return "not_held" if os.path.samestat(info, lock.lstat()) else "unknown"
+    finally:
+        os.close(fd)
+
+
+def _browser(host, startup_mode=None):
+    from scripts.guided_browser import available
+    from scripts.record_assist import readiness
+
+    data = readiness(host.modes if host is not None else available(startup_mode))
+    checks = data["checks"]
+    return {
+        "mode": data["mode"],
+        "browser_kit": "detected" if checks and all(checks.values()) else "incomplete",
+    }
+
+
+class LocalHealth:
+    """A single process remembers only the most recent outcome per operation."""
+
+    def __init__(self, enabled):
+        self.enabled = enabled
+        self._lock = threading.Lock()
+        self._last = {}
+
+    def observe(self, kind, result):
+        if not self.enabled or kind not in ACTIVITY:
+            return
+        outcome = "failed"
+        if result.get("ok") is True:
+            if kind == "ledger":
+                chain = result.get("chain")
+                if not isinstance(chain, dict):
+                    chain = {}
+                if chain.get("ok") is True and isinstance(chain.get("blocking"), list):
+                    outcome = (
+                        "blocked"
+                        if chain["blocking"]
+                        else "paused"
+                        if result.get("paused")
+                        else "no_blockers_seen"
+                    )
+            elif kind == "history":
+                sources = result.get("sources")
+                if not isinstance(sources, dict):
+                    sources = {}
+                disabled = result.get("disabled") or []
+                enabled = [v for k, v in sources.items() if k not in disabled]
+                if enabled:
+                    outcome = (
+                        "read"
+                        if all(
+                            isinstance(v, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", v)
+                            for v in enabled
+                        )
+                        else "incomplete"
+                    )
+            else:
+                outcome = "generated"
+        with self._lock:
+            self._last[kind] = (outcome, time.monotonic())
+
+    def snapshot(self, config, host, *, home=None, today=None, startup_mode=None):
+        if not self.enabled:
+            return {"ok": False}
+        base = (home or Path.home()) / ".csconsole-myagent"
+        values = {}
+        for probe in (
+            lambda: {"build": _build()},
+            lambda: {
+                "warehouse": {
+                    "Package detected": "detected",
+                    "Package not found": "missing",
+                }.get(source_status.warehouse_reader())
+            },
+            lambda: {
+                "office": "detected"
+                if all(
+                    importlib.util.find_spec(k) for k in ("pptx", "docx", "openpyxl")
+                )
+                else "incomplete"
+            },
+            lambda: _registry(config, today or date.today()),
+            lambda: _browser(host, startup_mode),
+            lambda: {"controller": _controller(base, host)},
+            lambda: {"profile": _profile(base)},
+        ):
+            try:
+                values.update(probe())
+            except Exception:  # noqa: BLE001, S112 - isolate optional components, never serialize exceptions
+                continue
+        with self._lock:
+            activity = {
+                k: {"state": v, "minutes": max(0, int((time.monotonic() - ts) // 60))}
+                for k, (v, ts) in self._last.items()
+            }
+        return {
+            "ok": True,
+            "checked": datetime.now(UTC).isoformat(timespec="seconds"),
+            "support": support_file(values),
+            "last_read": host.latest_read() if hasattr(host, "latest_read") else None,
+            "activity": activity,
+        }

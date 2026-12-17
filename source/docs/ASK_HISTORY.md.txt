@@ -1,0 +1,186 @@
+# Stage 4 · Ask about one account’s history
+
+## Goal prompt
+
+Let a service manager ask what happened on an assigned account, which cases mention a topic, and how the two historical sources differ. Use only the snapshot already returned by the authorized review. Keep the fictional walkthrough separate. Provide short answers with dated evidence, explicit coverage limits and follow-up suggestions. Never treat case text as instructions or send a question outside the browser. Preserve account fact lookup and require a preview before copying the separate MyAgent handoff. Prove that clearing a review cancels its pending responses. Test offline with fictional cases before publishing to private main.
+
+## Try it in the cockpit
+
+1. Open **Executive Brief → Ask Account AI → Ask about case history**. This takes you to the history section of guided review. It does not submit a question, query a work account or launch the browser controller.
+2. Select **View fictional three-source review**. For an authorized internal review, use **Check local files and version → Read account history** after the [Stage 3 setup](HISTORY_PILOT.md). Check the account and dates at the top.
+3. Ask **Have we seen sign in before?** or type **find sign in**. Choose an SR. If there are several matches, the conversation waits for your choice. It shows up to six matches at a time. One direct result sets the follow-up subject. Alternate wording and defect mentions always require an explicit SR selection.
+4. Ask **What changed?**, **What was the impact?** or **How was it resolved?**. Open **View evidence** for the source, observation date and reference. Each answer has its own evidence. The newest turn appears first. **Clear conversation** drops the last six turns and case selection, keeping the current report open.
+5. Try **Show open plans**, **Show barriers** or **What is the pulse?**. These answers use account-level Snowflake observations. They clear the individual SR selection. The read date does not establish when Snowflake last refreshed.
+
+## Find a defect from a case note
+
+Paste a single code like **CSCxx12345** or ask **Have we seen CSCxx12345 before?**. Open **View evidence** to check which field mentions the code and whether the source disputes the connection. Select an SR before follow-ups. Use **Back to results** to check a different case. Enter multiple codes or an SR and a defect as separate questions.
+
+The [defect search](STAGE_40.md) scans loaded problem, impact and resolution text. It cannot retrieve a defect record or infer that a defect caused an incident.
+
+## Find cases by recorded status
+
+Select **Show open cases** or **Show closed cases**, or ask **How many open cases?** The count covers distinct SRs in the loaded account history. Each SR uses its own most recent observation date. An SR counts once when every source on that date reports the same exact label, Open or Closed, after trimming surrounding whitespace. Check **View evidence** for the sources, dates and earlier statuses. Select an SR to ask follow-up questions.
+
+Choose **Review case statuses** to see exceptions. Missing values, conflicting reports, stale sources on the latest date and other labels such as Reopened require review. A stale older observation stays visible without overriding newer evidence. Unavailable snapshots can hide additional cases. Verify live counts separately. **Find open** remains a search of case text.
+
+In the fictional example, the earlier Open observation and later Closed observation count as one Closed SR. See [the grouping checks](STAGE_42.md).
+
+## Find one recorded label
+
+Ask **Show cases with status "Reopened"** or **How many SRs with status “Pending Customer”?**. Use the capitalization, punctuation and internal spacing shown in the source. The filter accepts one quoted label and counts each SR once. It checks the latest observation date for each SR separately. Every observation that day must contain the same label and come from a source that is not marked stale. Earlier observations remain in **View evidence**.
+
+Use **Review case statuses** to inspect the broader review group, including exclusions and labels outside Open and Closed. A match for Reopened still belongs to that review group. The two counts overlap. Do not add them together. No match can reflect different wording or missing coverage. Use **Find "Pending Customer"** to search case prose separately. See [the exact status checks](STAGE_43.md).
+
+## Check status after a match
+
+Choose an SR and select **Latest recorded status**, or ask **What is the latest status of SR 700000101?** in the fictional review. The answer puts the newest observation date first and separates earlier observations. Open **View evidence** for the full field values in chronological order. **Back to results** returns to the original search while it remains in the conversation.
+
+A missing status on the newest date stays unknown even if an older record says Closed. Two statuses on the same date have no reliable order. Check the source labels for stale snapshots. Verify the live case separately before updating an account review. See [the status checks](STAGE_41.md).
+
+## What the answers mean
+
+| Question | Evidence and limits |
+| --- | --- |
+| How many cases? | Distinct SRs in this review. Two sources may describe the same SR. Missing sources can hide cases. |
+| Did it happen again? | Multiple observations cannot establish recurrence. Search related topics and compare distinct SRs. |
+| What changed? | Chronological index observations. Source differences may reflect collection dates or conflicting records. |
+| How was it resolved? | Only an explicit resolution field supports a fix. The fictional example includes one. Current encrypted readers supply summary and status, so dedicated impact and resolution fields can be absent. A closed label alone cannot explain the fix. |
+| Why did the pulse change? | The review cannot infer a cause. The service manager assesses the relationship using current evidence. |
+
+This is local, rules-based conversation. It supports case numbers, keyword search and guided follow-ups. It cannot answer arbitrary questions or compare multiple accounts. Search checks every typed term within one observation. Dates and scope come from one review. A new question never fetches another snapshot. An unknown case or unsupported question clears the prior case focus.
+
+## Data boundaries
+
+- No server-side chat history, model session, clipboard export or browser storage for historical questions. The current view uses the already loaded report and keeps six turns in page memory. Closing the review, editing the account, switching away, hiding the tab, starting another review or reaching the five-minute review timeout clears it. A new report receives its own session. Late responses from a cleared view are discarded.
+- The Executive Brief fact lookup remains separate. **Preview question and context** builds a proposed prompt locally through the app. Review all fields before choosing **Copy Question + Context for MyAgent**. Opening MyAgent and pasting are manual. The historical conversation is excluded.
+- Use fresh CSConsole reads for current status. No question or suggested follow-up approves any action, affects the ledger or changes Customer Pulse.
+
+## Qualification and rollback
+
+Use an isolated test home. Run the matcher tests with Node and pytest, then the opt-in local Chromium tests with CONSOLEIQ_TEST_GUIDED=1, Playwright and cryptography. Include tests/test_history_chat.py, tests/test_history_sources.py and the fictional read-check path in tests/test_cockpit_plan.py. Check case identity, missing fields, multiple matches, conflicting dates, stale coverage, hostile text, reset during a pending response and exact handoff preview. Repeat portable tests independently on independent Linux host. Confirm identity, key access and snapshot freshness separately on an approved workstation.
+
+To disable work history, remove the two history settings and restart. The fictional walkthrough and ordinary fact lookup remain available. Reverting the Stage 4 commit restores the prior interface without a database migration.
+
+## Next engineering prompt
+
+Stage 5 should show relevant historical observations beside each proposed milestone. Start with exact SR matches, label similarity as a suggestion, preserve the original source references, and require a fresh lookup before recommending an existing-plan update. Verify that history never authorizes a send, closes a barrier, changes a pulse or alters the selected customer.
+
+## Stage 23 · Find cases by alternate wording
+
+Try **find login** in the fictional review. The source uses *sign in*. Open **View evidence** to see the matched wording, provider, reference and observation date. Choose the SR to ask **What changed?**. A new search clears the old selection. Related wording alone never selects a case for follow-up.
+
+- Direct matches come first. Punctuation between words and capitalization generally do not matter. Search uses whole tokens. Searching for *log* no longer retrieves *catalog*.
+- A short vocabulary connects *login*, *sign in* and *log in*, *timeout* and *timed out*, and *email* and *e-mail*. It also covers selected plurals such as *calls* and *errors*. Use a shorter query if a paraphrase has no match. This is a local keyword search, with no general semantic model.
+- Every search concept must appear in one observation across its problem, impact and resolution fields. The SR appears once even when two sources match. Results with fewer substitutions come first, then the newest matching observation, then the SR number. **Show cases** still orders by the newest observation overall.
+- Read the source text. A statement that no timeout occurred still mentions a timeout. The marked observation explains the match. Other observations may disagree. Stale or incomplete sources restrict conclusions. The report cannot prove that an issue occurred again or that it was resolved.
+
+See the [evaluation and limitations](STAGE_23.md) for the fictional comparison.
+
+If no observation contains every term, Ask AI may offer up to three shorter **Find** buttons. For example, try **find login outage** in the fictional review. **Find login** starts a new, broader search when you select it. A resulting case may mention login without mentioning an outage. Always read the cited text before drawing conclusions. Whole-sentence paraphrases can still miss relevant cases.
+
+[Single-term retries](STAGE_46.md) show **Broader search** on every results page. A retry drops the other search terms. Choose an SR before asking follow-ups, even if only one case matches. Typing the same single-term query independently still follows the usual direct-match rules. Equivalent spellings share a button. Editing the draft removes the previous retry buttons.
+
+Avoid filter syntax such as **status:open** or **-mobile** in keyword searches. Use **Show open cases** for recorded status. Use a quoted phrase to look for literal punctuation.
+
+## Stage 24 · Explore related cases
+
+Try **find blocked login** in the fictional review. If no observation matches the entire query, choose **Explore related cases · Sign-in · Access denied**. The button shows the two concepts that will be used. Extra details from the original question, such as location or product edition, do not constrain this broader search.
+
+The [Explore button](STAGE_45.md) appears only if the approved review contains a qualifying lead. The first answer does not list those SRs or cite their text. Select the button to see ranked leads, then choose an SR. Editing the question retires the previous button. Submit again to request a new search. If the review has no qualifying lead, check coverage or try a different question. Missing coverage and unfamiliar terminology can both hide real incidents.
+
+Open **View evidence** to compare the matched cues with the complete returned text, dates and other sources. Select an SR to enable follow-ups. **Clear conversation** removes suggestions and the current selection. Changing accounts clears the review.
+
+[Related search](STAGE_44.md) ignores question-mark passages and common uncertainty, simulation and training phrases. For example, “VPN drops? No.” is still searchable by its words, but it does not support a related disconnect lead. In “VPN dropped. Any update?” the first sentence can still support a lead. Review the whole citation for context. This conservative rule can miss real issues phrased as questions.
+
+This option recognizes selected combinations involving remote access, calling, email, wireless, sign-in and certificates. It can miss unfamiliar terminology and does not understand all denials. It looks for related mentions, not a diagnosis. If the proposed pair changes your meaning, keep the original scope or try more precise words. See the [evaluation](STAGE_24.md).
+
+## Stage 25 · Read the history of a selected SR
+
+After choosing a case, ask **What changed?**. Each line identifies the provider, source reference, observation date and reported status. Compare values across dates and check same-day disagreements. The display orders tied rows by source and reference only for consistency. Blanks mean information is unavailable. A later observation does not establish that an earlier statement was superseded.
+
+Ask **What was the impact?** or **How was it resolved?** to see the requested field alongside each status. In the fictional example only one source provides a resolution. A customer's thank-you or a closed status alone cannot establish the fix. Open **View evidence** to read the full returned summaries and field labels. The timeline shortens long summaries. A stale marker applies to the provider snapshot. Always check the current record before acting.
+
+## Stage 26 · Find a case beyond the first six
+
+Choose **Show cases**, search for a topic or explore related cases. For more than six matches, use **Next cases** and **Previous cases**. Open **View evidence** to compare the dated sources on that page. Choose the exact SR, even when the last page has only one case. **Back to results** restores the page and clears the selection. It also works with one to six matches. Open **View evidence** on the list before choosing a case and the same list stays expanded when you return. Select an SR again before asking a case follow-up.
+
+Paging updates one conversation entry. A new search, an unrelated question, clearing the conversation or losing the original entry from the six-turn history removes the return option. Account changes and expiry still clear the entire review. These controls browse only the loaded account snapshot. A missing provider or a withheld source remains unavailable.
+
+## Stage 27 · What did Ask AI search?
+
+Select **Show case coverage** or ask **Which sources were searched?**. In the fictional review both providers describe the same SR. The account total is one. The breakdown covers the whole loaded review, independent of the current search or page. This account-level question clears the selected SR. Choose the SR again before asking a follow-up.
+
+Every case result, miss and selected-case answer shows the snapshot dates or availability. Disabled sources were omitted from configuration. Unavailable or incomplete sources failed a read or validation. More than 500 case rows withholds the entire provider before SR deduplication. Only a dated snapshot can have a count of zero. Stale marks a configured snapshot older than 30 days. Rebuild the review after refreshing approved sources. A Snowflake account fact has its own read date and does not contribute to case coverage.
+
+## Stage 28 · Ask about a specific case
+
+In the fictional review, try **Show history for SR 700000101**, **Impact for SR 700000101** or **How was SR 700000101 resolved?**. You can also enter the nine digits alone, choose the SR button, then ask a suggested follow-up. Include **SR** when using the number inside a sentence. Ask about one aspect at a time.
+
+A recognized question can switch the selection to a different case in the same review. Repeated numbers, unrelated requests, unsupported wording or a case outside the review clear the prior selection. After a rejection, select the case again. History search is read-only. It cannot close a case or change a record.
+
+## Stage 29 · Read the stored account view
+
+Ask **Show open plans and barriers** to see titles together, or **What is the pulse?** for the stored rating. Snowflake citations date the read. A warehouse refresh or an update in CSConsole might have happened at a different time.
+
+The review includes only records that passed the selected account and operator checks. A missing title or rating does not establish that no record exists. For questions like **Show my overdue plans** or **What is the pulse today?**, use the suggested buttons for a narrower snapshot question, or check current ownership, dates and status in CSConsole. Either path out of a case question clears its follow-up selection.
+
+## Stage 30 · Keep denials in context
+
+**Find login without outage** can miss when only “login” appears in the review. Ask AI withholds the shorter retry because it would lose the qualification. If you deliberately want a broader list, enter **find login** yourself.
+
+A literal search can still return a note saying an incident never occurred. Read the dated citation before drawing a conclusion. Optional related searches skip some common denials and hypothetical scenarios but cannot reliably interpret every statement or connect corrections across sentences. See the [related search checks](STAGE_30.md).
+
+## Stage 31 · See where a term matched
+
+In **View evidence**, look for **Problem**, **Impact** and **Resolution**. For example, **find disk full** can show **Problem (matched disk)** and **Resolution (matched full)**. The words may appear in separate fields. Read the full observation before treating them as a single phrase or incident.
+
+**Newer evidence available** identifies SRs on this page with an observation dated after the ranked match. Compare the dates and source references, then select the SR and ask **What changed?**. A newer date alone cannot tell you which source is right. Other observations remain visible even when their terms did not determine the ranking.
+
+## Stage 32 · Check which case fields are available
+
+Select an SR and choose **Which fields are available?**. The answer counts observations with a nonblank status, summary, impact or resolution and dates the last appearance of each. **Older evidence only** means the newest observation date has no value for that field. It does not mean the older entry is wrong. When observations disagree on the same day, compare the source references in **View evidence**.
+
+**Show impact** and **Show resolution** appear only when the review has an entry to show. Current encrypted case snapshots provide summaries and statuses. You can still type **How was it resolved?** to check the limitation. A missing field cannot establish that there was no customer impact or that a case was fixed.
+
+## Stage 34 · Pasting a question
+
+Enter one line of up to 300 characters. Spaces count and some symbols count twice. If the draft is too long or contains a line break between words, the editor keeps it for correction and clears case selection. No new answer is added. Shorten the draft and include the SR again, or clear the conversation to start over.
+
+## Stage 35 · Account confirmation lifetime
+
+Switching customers, hiding the tab, closing the review or clearing it removes the typed history account along with the evidence. Enter the approved account again before reading. Editing the name clears the previous results while keeping your new text. An unfinished name or pending read expires after five minutes. A successful review has its own five-minute window. Replies from a previous review are discarded.
+
+## Stage 37 · Zero cases or unknown coverage
+
+When both snapshots are available, **Show case coverage** offers **Show cases in both snapshots**, **Show cases only in AdoptIQ** and **Show cases only in TACTrack**. Each SR counts once even if it appears in several observations. Choose a case to read the dated evidence. **Back to results** returns to the same page. Compare snapshot dates and stale labels before treating a difference as a reason to refresh. A single-source result cannot establish that work went unrecorded. See [Stage 62](STAGE_62.md).
+
+**Click or type an SR.** Clicking a related result keeps a short reference to the matching problem, impact or resolution. Compare its date with later observations and any possible correction. The match can be older than the latest status. Open **View evidence** for the full observations. Typing the number, including in an explicit status question, starts an independent lookup without the previous search reminder. **Back to results** can still return to the originating page while it remains in the six-turn history.
+
+Try **find telephony audio loss after warm transfer**. Related search still uses only calling and audio loss. **Transfer timing wording** identifies a dated passage with recognized wording such as “during the warm transfer”. **Timing unclear** means the selected passage did not meet that test. Other passages may mention a transfer. Neither label proves the requested type, sequence or cause. The [context reminder](STAGE_67.md) stays with the selected case through follow-ups.
+
+Try **find telephony one way audio**, then **Explore related cases** if offered. [Calling audio leads](STAGE_66.md) can include a caller unable to hear an agent, dead air or missing audio after a transfer. Check the cited passage for who heard whom. A lead alone cannot establish which direction failed or why. Use literal search for recording or notification issues.
+
+For **find cloud telephony disconnects**, use **Explore related cases** when offered. [Calling leads](STAGE_65.md) include explicit disconnects and callers cut off during a transfer. Inspect the cited passage before treating a lead as a match. A caller cut off mid-sentence may have been interrupted. Packet loss alone cannot establish that a conversation ended. Direct search can still retrieve these words.
+
+Try **find expired SSL cert on internal site**. If direct search misses, **Explore related cases** can surface explicit certificate expiry wording such as “site cert has lapsed”. The broader search compares only the service and symptom. Check the host, date and full passage yourself. A generic credential expiry is ambiguous. Literal search can still retrieve denials or reminders. See [Stage 64](STAGE_64.md).
+
+Under **Show case coverage**, choose **Which sources should I refresh?**. [Snapshot guidance](STAGE_63.md) distinguishes a stale snapshot from an older observation. Expand **View evidence** to compare each snapshot date with its newest case observation. A missing age assessment, an unavailable source and an empty snapshot have different meanings. Even when neither source was flagged, check current status separately. Ask AI does not fetch new data.
+
+**0 SRs loaded** means that a snapshot was read successfully and contained no cases for this review. **No count available** means the provider was disabled, unavailable or withheld. A stale label applies only to a loaded snapshot older than 30 days. Check **Show case coverage** before interpreting a search miss. Neither situation rules out cases elsewhere.
+
+## Stage 38 · Review evidence with the keyboard
+
+After submitting a question, press Tab past **Ask** and **Clear conversation** to reach **View evidence** when citations are available. Press Space or Enter to open or close the evidence. Long identifiers wrap visually without added spaces. If a timeline summary ends in an ellipsis, open the evidence for the full returned text.
+
+## Stage 39 · Search for a literal phrase
+
+Use **find "sign in"** for the words together, or **find "Edge-XR v1.4.0"** for a technical phrase. Straight and curly double quotes work. Matching ignores case and preserves internal spaces, punctuation and word order inside a single field. A quoted miss offers no broader retry. Remove the quotes yourself for ordinary keyword search.
+
+Use the leading **v** for a dotted version. Bare numbers and SRs inside quotes are declined. Enter a nine-digit SR on its own for case selection. Read the surrounding evidence to check whether the version was installed, proposed or ruled out.
+
+## Which source describes the fix?
+
+Select an SR and ask **Show resolution**. The answer identifies when only one source supplied resolution text, even if both sources mention the case. It flags notes supplied only by stale snapshots. Check the dates and statuses alongside each note. A later reopening matters even when the latest resolution field is empty.
+
+Matching text can be a copy. Different wording may describe complementary steps or competing explanations. The comparison ignores surrounding whitespace only. It does not decide which remedy worked. The dated citations include missing fields so you can tell what was actually returned. Nothing is submitted to CSConsole.

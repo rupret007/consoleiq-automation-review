@@ -1,0 +1,17 @@
+# Interrupted second Action Plan
+
+**Goal** — Recover the right plan without repeating a create or losing the earlier verified work. Keep the original run folders together. In Runs, inspect the last saved state before acting. For a saved sequence use the standalone sandbox cockpit. Cursor and read-only mode cannot reopen a multi-plan sequence.
+
+| Last known point | What to do |
+| --- | --- |
+| Staged locally, no paste attempted | Reopen the reviewed plan. Check earlier plans and the pending text. Approve the paste separately from Send. Reopening this stage covers just this plan. |
+| Paste may have happened | Inspect the composer and conversation manually. If the ledger says pasted, the guided client refuses both another create and a lookup for an unsent draft. |
+| Request sent or preview appeared | Stop. After the local 45-second wait, request a fresh lookup with separate paste and send approvals. Without confirmation history or a known receipt, a matching title cannot verify the save. |
+| Confirmation attempted, receipt uncertain | Inspect the targeted lookup. The result must agree with the account, reviewed details and any known record ID. Never repeat the parent create. |
+| Missing children | Review the parent link and proposed additions manually. Recovery sends no child writes and offers no next plan. |
+| Lookup complete | Verify the result before saving a pause for remaining work. Resume separately and review the new baseline. |
+| Earlier run changed, another controller active, reused ID or conflicting receipt | Stop and inspect. Release the other controller through its owner. Preserve the run folders. Do not bypass a lock or edit the ledger. |
+
+The restart check reacquires earlier run leases, verifies ledger tips, account, window, selected sources and evidence before a paste. Previously, opening a locally staged second plan directly could skip the earlier run checks. A new approval cannot substitute for missing history.
+
+The fictional tests in tests/test_cockpit_plan.py use disposable ledgers, a simulated local CLI and a fake tab for interruptions. The separate Chromium rehearsal covers the normal two-plan flow. Neither establishes the outcome of an interrupted service transaction. Confirm actual assistant behavior on the authorized workstation.

@@ -1,0 +1,215 @@
+"""Standalone operator panel. No persistence or automatic refresh."""
+
+HEALTH_PANEL = r"""
+let managedEdited=false;
+document.addEventListener("input",event=>{
+  if(event.isTrusted && !event.target.closest("#health-dialog")) managedEdited=true;
+});
+function showLocalHealth(){
+  if(document.getElementById("health-dialog")) return;
+  const previous=document.activeElement;
+  const backdrop=el("div","modal-backdrop");
+  backdrop.id="health-dialog";
+  const dialog=el("section","modal-dialog");
+  dialog.setAttribute("role","dialog");
+  dialog.setAttribute("aria-modal","true");
+  dialog.setAttribute("aria-label","Workstation health");
+  const header=el("div","modal-head");
+  const body=el("div","modal-body");
+  const footer=el("div","modal-actions");
+  const note=el("p","muted","");
+  note.setAttribute("role","status");
+  const button=(text,action)=>{
+    const b=el("button","btn-secondary btn-sm",text);
+    b.type="button"; b.onclick=action;
+    return b;
+  };
+  const close=()=>{
+    document.removeEventListener("keydown",key);
+    backdrop.remove();
+    restoreFocusAfterModal(previous);
+  };
+  function key(event){
+    if(event.key==="Escape") close();
+    else trapModalFocus(event,dialog);
+  }
+  const done=button("Close",close);
+  const refresh=button("Refresh checks",load);
+  const preview=el("details","health-preview");
+  const file=el("pre","");
+  const download=button("Download support JSON",()=>{
+    if(!preview.open || !file.textContent) return;
+    const url=URL.createObjectURL(new Blob([file.textContent],{type:"application/json"}));
+    const a=el("a","");
+    a.download="ConsoleIQ-local-support.json"; a.href=url;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),30000);
+  });
+  preview.append(el("summary","","Preview support file"),el("p","muted","Only the setup codes below are included. Session activity stays here. Nothing is sent."),file,download);
+  header.append(el("h3","","Workstation health"),done);
+  const review=button("Review support file",()=>{
+    preview.open=true;
+    preview.querySelector("summary").focus();
+    preview.scrollIntoView({block:"start"});
+  });
+  footer.append(review,refresh);
+  dialog.append(header,note,body,footer); backdrop.append(dialog);
+  document.body.append(backdrop);
+  document.addEventListener("keydown",key);
+  done.focus();
+  function section(title,items){
+    const group=el("section","health-group");
+    group.append(el("h4","section-kicker",title));
+    for(const [name,state,hint] of items){
+      const row=el("div","health-item");
+      row.append(el("strong","",name),el("span","",state.replaceAll("_"," ")));
+      if(hint) row.append(el("small","muted",hint));
+      group.append(row);
+    }
+    body.append(group);
+  }
+  async function load(){
+    refresh.disabled=true; review.disabled=true;
+    file.textContent="";preview.open=false;
+    body.replaceChildren();body.scrollTop=0;
+    note.textContent="Checking local setup…";
+    try {
+      const data=await apiPost("/api/local-health",{});
+      if(!backdrop.isConnected) return;
+      if(!data.ok) throw new Error();
+      const c=data.support.checks;
+      note.textContent="ConsoleIQ "+data.support.version+" · "+new Date(data.checked).toLocaleString()+" · This device only";
+      const last=data.activity;
+      const advice={
+        blocked:"Stop. Inspect the ledger and reconcile with a fresh lookup. Never repeat an uncertain send.",
+        paused:"Resume in the run cockpit and review the next plan before approving.",
+        no_blockers_seen:"Last inspected run only. Refresh the ledger before continuing.",
+        incomplete:"Review the approved sources and their coverage before using history.",
+        read:"The last request returned the enabled sources. Check snapshot age separately.",
+        generated:"Generated locally. Saving or delivery was not verified."
+      };
+      function activity(id,title,failure){
+        const event=last[id];
+        if(!event) return [title,"No observation",""];
+        const when=event.minutes===0?"just now":event.minutes+" min ago";
+        return [title,event.state+" · "+when,advice[event.state]||failure];
+      }
+      if(["blocked","failed"].includes(last.ledger?.state))
+        body.append(el("p","submit-warn-box","Check the last ledger before sending. Never retry an uncertain write."));
+      const releases=el("section","health-group");
+      const check=button("Check for updates",async()=>{
+        check.disabled=true;
+        result.textContent="Checking the local release folder…";
+        try {
+          const r=await apiPost("/api/release-check",{});
+          const hints={
+            disabled:"Release checks are off. Ask your administrator for the approved folder and verification key.",
+            configuration:"Check the release configuration with your administrator.",
+            signature:"Publisher could not be verified. Stop and check with your administrator.",
+            dependency:"The optional release verification package is missing.",
+            destination:"This release belongs to a different product, channel or platform.",
+            unavailable:"Check that the release folder is synced locally and the app can save its check history.",
+            rollback:"An older release was offered. Ask your administrator to check the channel.",
+            conflict:"Two different releases share a build number. Ask your administrator to review them.",
+            clock:"The system date is earlier than the last verified check. Verify the clock.",
+            expired:"This release notice expired. Check folder sync with your administrator.",
+            providers:"Case history compatibility could not be confirmed.",
+            damaged:"Package verification failed. Check folder sync with your administrator.",
+            busy:"Another check is running. Try again after it finishes."
+          };
+          const label={available:"Update available",current:"Configured build matches the signed package",compare:"Same version. Installed build unknown"}[r.status];
+          if(label){
+            result.replaceChildren(el("strong","",label+" · "+r.channel+" · v"+r.version+" · Build "+r.build),
+              el("p","",r.notes),
+              el("p","muted","Package verified. This check does not verify the running files or install an update."),
+              el("small","muted","Valid through "+r.expires+" UTC · ZIP SHA-256 "+r.sha256));
+            if(r.restart_token){
+              const ask=button("Install on next safe restart",()=>{
+                if(managedEdited || pendingDraftActions || pickingEvidenceFile || STATE.circuitCopyBusy || GUIDE.busy || GUIDE.session ||
+                   document.querySelector('[aria-busy="true"]')){
+                  result.append(el("p","","Finish your work, save any edits, then reopen a clean cockpit to approve."));
+                  return;
+                }
+                ask.disabled=true;
+                const approve=button("Close safely and queue build "+r.build, async()=>{
+                  approve.disabled=true;
+                  try {
+                    if(managedEdited || pendingDraftActions || GUIDE.session || GUIDE.busy || document.querySelector('[aria-busy="true"]')) throw new Error();
+                    const answer=await apiPost("/api/managed-restart",{token:r.restart_token,saved:true});
+                    if(!answer.ok) throw new Error();
+                    result.textContent="Closing the cockpit. Wait for the launcher to confirm, then start it again to test the queued build. Close this tab.";
+                  } catch {
+                    result.textContent="Approval unconfirmed. Check the launcher before continuing. Finish open work and check again if needed.";
+                  }
+                });
+                const cancel=button("Cancel",()=>{box.remove();ask.disabled=false;});
+                const box=el("div","");
+                box.append(el("p","","Save drafts, finish reports and close other tabs first. Confirm only when all work is saved. The cockpit will close. The next managed launch will test the queued build before switching. Check the running version afterward."),approve,cancel);
+                result.append(box);
+                approve.focus();
+              });
+              result.append(ask);
+            }
+          } else result.textContent=hints[r.status]||"Release could not be verified. Ask your administrator to check the package.";
+        } catch { result.textContent="Check unavailable. No changes made to your installation."; }
+        finally {check.disabled=false;}
+      });
+      const result=el("div","health-result","Checks the local release folder only. Nothing will be installed.");
+      result.setAttribute("role","status");
+      releases.append(el("h4","section-kicker","ConsoleIQ updates"),check,result);
+      body.append(releases);
+      section("Browser and automation",[
+        ["Mode",c.mode,"Work modes require separate approval for every submission. Sign-in was not tested."],
+        ["Controller",c.controller,c.controller==="busy"?"Finish or release the other session. Never delete its lock.":"Point-in-time check only. The controller checks again on start."],
+        ["Dedicated profile",c.profile,c.profile==="check_access"?"Stop and check directory ownership and permissions.":c.profile==="unsupported"?"Use a supported POSIX host for guided work.":"No cookies inspected."],
+        ["Browser setup",c.browser_kit,c.browser_kit==="detected"?"Local prerequisites detected. Rehearse before work.":"Use Check local browser setup to inspect Node, the MCP pin and Cursor configuration."]
+      ]);
+      const read=data.last_read;
+      if(read){
+        const group=el("section","health-group");
+        const copy=button("Copy read check report",async()=>{
+          copy.disabled=true;
+          try{
+            const latest=await apiPost("/api/local-health",{});
+            if(!copy.isConnected) return;
+            if(latest.last_read?.report!==read.report){
+              await load();
+              note.textContent="Read check changed or expired. Review the refreshed checks. Nothing copied.";
+              return;
+            }
+            await copyText(copy,read.report,"Read check","Copied",()=>copy.isConnected);
+          }catch{
+            note.textContent="Cannot verify the last check. Refresh before copying.";
+          }finally{copy.disabled=false;}
+        });
+        group.append(el("h4","section-kicker","Last two-assistant read check"),
+          el("pre","guide-report",read.report),el("p","",read.message),copy,
+          el("p","muted","Available for 15 minutes or until another guided session starts. Excluded from support JSON. Never retry an uncertain send."));
+        group.querySelector("pre").style.cssText="white-space:pre-wrap;overflow-wrap:anywhere";
+        body.append(group);
+      }
+      const source=(name,state)=>[name,state,state==="over_30_days"?"Request a current approved snapshot.":state==="check_file"?"Check the mapped encrypted file with the data owner.":""];
+      section("Approved case history",[
+        ["History mapping",c.registry,c.registry==="validated"?"Ages use declared dates. Files have not been decrypted or verified.":c.registry==="disabled"?"Optional history is off.": "Check the mapping, digest and expiry before reading."],
+        source("AdoptIQ",c.adoptiq),source("TACTrack",c.tactrack),
+        ["Snowflake reader",c.warehouse,c.warehouse==="detected"?"Connection and grants untested.":"Check the approved warehouse installation."]
+      ]);
+      section("Installation",[
+        ["Version declarations",c.build,c.build==="aligned"?"Runtime, installed package, project and lock agree.":c.build==="mismatch"?"Use a matching installation before continuing.":"Version alignment could not be verified."],
+        ["Office packages",c.office,c.office==="detected"?"Package presence only.":"Check the optional exports dependencies."]
+      ]);
+      section("Last observations in this app session",[
+        activity("ledger","Run ledger","Review the original run manually. Unresolved work is unknown."),
+        activity("history","History request","Recheck the mapping, signed-in owner and coverage."),
+        activity("review","Manager review","Check the selected accounts and comparison date."),
+        activity("office_file","Manager file","Check Office dependencies and rebuild the review.")
+      ]);
+      file.textContent=JSON.stringify(data.support,null,2);
+      body.append(preview); review.disabled=false;
+    } catch {
+      if(backdrop.isConnected) note.textContent="Checks unavailable. Retry once or use the existing local setup checks.";
+    } finally {refresh.disabled=false;}
+  }
+  load();
+}
+"""

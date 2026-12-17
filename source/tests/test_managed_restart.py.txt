@@ -1,0 +1,617 @@
+"""Disposable managed installs only. No real feed, identity, profile or sign-in."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import socket
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import test_release_check as checks
+
+from csconsole_myagent import managed as m
+from csconsole_myagent import release_check as rc
+from scripts import package_bundles, release_payload
+
+feed = checks.feed
+
+
+def test_exact_offer_and_idle(feed):
+    import threading
+
+    gate = m.RestartGate()
+    gate.accepting = True
+    server = SimpleNamespace(
+        _browser_host=None,
+        _reviews={},
+        release_check=feed.client,
+        _brief_scheduler=SimpleNamespace(_stop=threading.Event()),
+    )
+    for name in ("_browser_lock", "_history_lock", "live_sf_lock", "_review_lock"):
+        setattr(server, name, threading.Lock())
+
+    def offer():
+        return {
+            "saved": True,
+            "token": gate.present(feed.client.check())["restart_token"],
+        }
+
+    with gate.request():
+        token = offer()
+        assert not gate.approve(server, dict(token, saved=False))
+        assert not gate.approve(server, token)
+        with gate.request():
+            assert not gate.approve(server, offer())
+        from csconsole_myagent.scheduler import _SCHED_LOCK
+
+        with _SCHED_LOCK:
+            assert not gate.approve(server, offer())
+        expired = offer()
+        gate.offer = (expired["token"], 0, gate.offer[2])
+        assert not gate.approve(server, expired)
+        server._reviews["test"] = "pending"
+        assert not gate.approve(server, offer())
+        server._reviews.clear()
+        with server._history_lock:
+            assert not gate.approve(server, offer())
+        token = offer()
+        feed.write(build=6)
+        assert not gate.approve(server, token)
+        assert gate.approve(server, offer())
+    assert gate.approved["build"] == "6"
+    assert server._brief_scheduler._stop.is_set()
+    with gate.request() as ok:
+        assert not ok
+
+
+def test_legacy_cannot_queue(feed, serve):
+    srv = serve()
+    result = checks.post(srv, {}, path="/api/release-check")[1]
+    assert result["status"] == "available" and "restart_token" not in result
+    assert (
+        checks.post(srv, {"token": "x", "saved": True}, path="/api/managed-restart")[0]
+        == 409
+    )
+
+
+serve = checks.serve
+
+
+def test_locks_and_unresolved_runs(feed, monkeypatch):
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(feed.root.parent / "work"))
+    launch = m.Launcher()
+    with m.exclusive(launch.root / "launcher.lock"), pytest.raises(OSError):
+        launch.execute("run")
+    with (
+        m.exclusive(Path.home() / ".csconsole-myagent" / ".browser.lock"),
+        pytest.raises(OSError),
+        m.quiet(),
+    ):
+        pytest.fail()
+    folder = m.run_views.runs_root() / "offline"
+    folder.mkdir(parents=True)
+    for part in (".controller.lock", "paused.json", "ledger.jsonl"):
+        path = folder / part
+        path.write_text("incomplete")
+        with pytest.raises(rc.Refused), m.quiet():
+            pytest.fail()
+        path.unlink()
+    (folder / "ledger.jsonl").touch()
+    monkeypatch.setattr(
+        m.audit,
+        "verified_snapshot",
+        lambda _: (
+            {"ok": True, "blocking": ["x"], "states": {"x": "sent_unconfirmed"}},
+            [],
+        ),
+    )
+    with pytest.raises(rc.Refused), m.quiet():
+        pytest.fail()
+
+
+def test_insufficient_space_and_interrupted_staging(feed, monkeypatch):
+    launch = m.Launcher()
+    approval = m._selection(feed.client.check())
+    launch.root.mkdir(mode=0o700)
+    with monkeypatch.context() as patch:
+        patch.setattr(m.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+        with pytest.raises(rc.Refused, match="space"):
+            launch.prepare(approval)
+    for step in ("unpack", "dependencies", "probe"):
+        with monkeypatch.context() as patch:
+            patch.setattr(m, "dependencies", lambda _: None)
+            patch.setattr(m, step, Mock(side_effect=OSError("interrupted")))
+            with pytest.raises(OSError):
+                launch.prepare(approval)
+            assert not list(launch.root.iterdir())
+    feed.write(build=7)
+    with pytest.raises(rc.Refused, match="changed"):
+        launch.prepare(approval)
+
+
+def test_interrupted_pointer_and_replay(feed, monkeypatch):
+    launch = m.Launcher()
+    launch.root.mkdir(mode=0o700)
+    original = {
+        "active": {"build": "2"},
+        "previous": {"build": "1"},
+        "pending": None,
+        "trial": True,
+    }
+    m.write(launch.pointer, original)
+    with monkeypatch.context() as patch:
+        patch.setattr(m.os, "replace", Mock(side_effect=OSError))
+        with pytest.raises(OSError):
+            m.write(launch.pointer, {})
+    assert m.read(launch.pointer) == original
+    launch.execute("cancel")
+    assert m.read(launch.pointer) == {
+        "active": original["previous"],
+        "previous": None,
+        "pending": None,
+    }
+    active = {"build": "1", "identity": "abc", "version": "1.1.0", "channel": "stable"}
+    pending = {"from": "abc", "release": dict(active, build="2")}
+    m.write(launch.pointer, {"active": active, "previous": None, "pending": pending})
+    monkeypatch.setattr(launch, "location", lambda _: None)
+    monkeypatch.setattr(launch, "prepare", Mock(side_effect=KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        launch.execute("run")
+    assert m.read(launch.pointer)["pending"] is None
+
+
+@pytest.mark.parametrize(
+    "name", ["../escape", "C:drive", "AUX.txt", ".venv/path", "evil\\file"]
+)
+def test_reject_unsafe_extraction(tmp_path, name):
+    archive = tmp_path / "bad.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("bundle/" + name, "test")
+    if name.startswith("evil"):
+        archive.write_bytes(archive.read_bytes().replace(b"evil/file", name.encode()))
+    with pytest.raises(rc.Refused):
+        m.unpack(archive, tmp_path)
+
+
+def publish(feed, tmp_path, build, broken=False):
+    # Use the shipped login-free package. Linux exercises the Python tree only.
+    platform = "windows" if os.name == "nt" else "mac"
+    bundle = package_bundles.package_bundles(
+        out_dir=tmp_path / "packages", with_read_login=False, platforms=(platform,)
+    )[platform]
+    label = {"linux": "Linux", "windows": "Windows", "darwin": "Mac"}[feed.s["system"]]
+    path = feed.folder / f"ConsoleIQ-{build}.zip"
+    with (
+        zipfile.ZipFile(bundle) as src,
+        zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as out,
+    ):
+        for name in src.namelist():
+            data = src.read(name)
+            if broken and name.endswith("/local_app.py"):
+                data += b"\ndef create_app_server(**kw): raise RuntimeError('fictional startup failure')\n"
+            out.writestr(name.replace("ConsoleIQ-Mac-", f"ConsoleIQ-{label}-"), data)
+    raw, _ = release_payload.prepare(
+        path.resolve(),
+        system=feed.s["system"],
+        arch=feed.s["arch"],
+        channel="stable",
+        build=build,
+        key=feed.pub,
+        commit="c" * 40,
+        expires="2099-12-31",
+        notes="Fictional managed release",
+    )
+    feed.manifest.write_bytes(checks.signer(feed.key, raw))
+
+
+@pytest.mark.skipif(
+    os.getenv("CONSOLEIQ_TEST_UPGRADE") != "1", reason="Opt-in offline managed upgrade"
+)
+@pytest.mark.parametrize(
+    "entry",
+    ["provision", "open"]
+    + (["portable"] if os.getenv("CONSOLEIQ_TEST_PORTABLE") else []),
+)
+def test_managed_restart(feed, tmp_path, monkeypatch, entry):
+    from playwright.sync_api import expect, sync_playwright
+
+    home = tmp_path.resolve()
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(home / "work"))
+    monkeypatch.setenv("LOCALAPPDATA", str(home / "local"))
+    monkeypatch.setenv("CONSOLEIQ_BROWSER_MODE", "rehearsal")
+    installation = m.Launcher()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    sentinels = [
+        home / path
+        for path in (
+            ".csconsole-myagent/browser-profile/test",
+            "work/prefs",
+            "work/runs/test/baseline/example",
+            "sync/AdoptIQ/latest.json",
+            "sync/TACTrack/latest.json",
+        )
+    ]
+    for path in sentinels:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"unchanged")
+    command = [sys.executable, "-m", "csconsole_myagent.managed"]
+    environment = None
+    if entry == "portable":
+        from scripts import build_portable
+
+        kit = home / "Portable Kit"
+        build_portable.build(
+            kit, Path(os.environ["CONSOLEIQ_TEST_PORTABLE"]), feed.pub.hex(), "stable"
+        )
+        feed.folder = kit / "releases" / feed.folder.relative_to(feed.root)
+        feed.folder.mkdir(parents=True)
+        feed.manifest = feed.folder / "latest.json"
+        command = [
+            str(m._python(kit / "payload/runtime")),
+            "-I",
+            "-B",
+            "-S",
+            str(kit / "start.py"),
+        ]
+        environment = m._environment()
+        environment.update(
+            PATH="", NODE_OPTIONS="--nonexistent-flag", CONSOLEIQ_RELEASE_KEY="invalid"
+        )
+    publish(feed, home, 1)
+    original = None
+    assert not installation.pointer.exists()
+    if entry == "provision":
+        installation.execute("provision")
+
+    @contextlib.contextmanager
+    def run(expected):
+        with subprocess.Popen(
+            [
+                *command,
+                "run" if entry == "provision" else "open",
+                "--port",
+                str(port),
+            ],
+            stdout=subprocess.PIPE,
+            env=environment,
+            text=True,
+        ) as proc:
+            import queue
+            import threading
+
+            messages = queue.Queue()
+
+            def collect():
+                for line in proc.stdout:
+                    messages.put(line)
+                messages.put(None)
+
+            threading.Thread(target=collect, daemon=True).start()
+            try:
+                line = messages.get(timeout=90)
+                if line and line.startswith("Preparing verified build"):
+                    line = messages.get(timeout=90)
+                if line and ("Restoring" in line or "Checking the previous" in line):
+                    line = messages.get(timeout=45)
+                assert line and f"build {expected} ready" in line, line
+                assert m.read(installation.pointer)["active"]["build"] == str(expected)
+                yield
+                assert proc.wait(timeout=10) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.getenv("CHROME_PATH"), chromium_sandbox=True)
+        for active, offer in ((1, 2), (2, 3), (2, 4), (1, 5)):
+            if offer == 5:
+                installation.execute("cancel")
+                state = m.read(installation.pointer)
+                assert state["pending"] is None and state["previous"] == original
+                selected = installation.location(state["active"])
+                assert installation.location(original) != selected
+                damage = (
+                    "node_modules/@playwright/mcp/cli.js"
+                    if entry == "portable"
+                    else "README.md"
+                )
+                (selected / damage).write_text("Fictional corruption")
+
+            with run(active):
+                if offer == 2:
+                    original = m.read(installation.pointer)["active"]
+                    assert not (
+                        installation.root / original["instance"] / "runs"
+                    ).exists()
+                publish(feed, home, offer, broken=offer == 3)
+                page = browser.new_page()
+                page.set_default_timeout(8000)
+                page.goto(f"http://127.0.0.1:{port}/?tab=draft")
+                page.wait_for_load_state("networkidle")
+                if offer == 2:
+                    page.evaluate(
+                        "const edit=document.createElement('textarea');document.body.appendChild(edit);edit.focus()"
+                    )
+                    page.keyboard.type("Unsaved fictional note")
+                    page.click("#btn-status-menu")
+                    page.locator("[data-local-health]:visible").click()
+                    page.get_by_text("Check for updates", exact=True).click()
+                    page.get_by_text("Install on next safe restart", exact=True).click()
+                    expect(page.locator(".health-result")).to_contain_text(
+                        "save any edits"
+                    )
+                    page.reload(wait_until="networkidle")
+                page.click("#btn-status-menu")
+                page.locator("[data-local-health]:visible").click()
+                panel = page.locator("#health-dialog")
+                panel.get_by_text("Check for updates", exact=True).click()
+                expect(panel.locator(".health-result")).to_contain_text(
+                    "Update available"
+                )
+                panel.get_by_text("Install on next safe restart", exact=True).click()
+                expect(panel).to_contain_text("test the queued build before switching")
+                panel.get_by_text(
+                    f"Close safely and queue build {offer}", exact=True
+                ).click()
+                expect(panel).to_contain_text("Closing the cockpit")
+                page.close()
+            assert m.read(installation.pointer)["pending"]["release"]["build"] == str(
+                offer
+            )
+        browser.close()
+    installation.execute("cancel")
+    state = m.read(installation.pointer)
+    assert state == {"active": original, "previous": None, "pending": None}
+    assert all(p.read_bytes() == b"unchanged" for p in sentinels)
+
+
+def _queued_upgrade():
+    def build(n):
+        return {
+            "build": str(n),
+            "version": "1.0.0",
+            "channel": "stable",
+            "identity": str(n) * 64,
+        }
+
+    return {
+        "active": build(2),
+        "previous": build(1),
+        "pending": {"from": build(2)["identity"], "release": build(3)},
+    }
+
+
+@pytest.mark.parametrize("action", ["run", "rollback", "recover"])
+def test_launcher_exits_during_trial(feed, monkeypatch, action):
+    """Hard exit a separate launcher after start, before the final health check."""
+    launch = m.Launcher()
+    launch.root.mkdir(mode=0o700)
+    state = _queued_upgrade()
+    if action != "run":
+        state["pending"] = None
+    m.write(launch.pointer, state)
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(launch.root.parent / "work"))
+    monkeypatch.setenv("LOCALAPPDATA", str(launch.root.parent / "local"))
+    # Stub the child only. Exercise the launcher locks, disk writes and abrupt exit.
+    program = """
+import os, sys
+from unittest.mock import Mock
+from csconsole_myagent import managed as m
+from csconsole_myagent import local_app
+action = sys.argv[1]
+launcher = m.Launcher()
+def location(entry):
+    if action == 'recover' and entry['build'] == '2':
+        raise OSError('damaged')
+    return launcher.root
+launcher.location = location
+launcher.prepare = lambda approval: approval
+m.subprocess.Popen = Mock(return_value=Mock())
+def interrupt(child, path):
+    if path.name == 'started':
+        child.stdin.write.assert_called_once_with(b'start\\n')
+        os._exit(71)
+m.wait_for = interrupt
+launcher.execute('rollback' if action == 'rollback' else 'run')
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, action], check=False, timeout=30
+    )
+    assert result.returncode == 71
+    expected = dict(state, pending=None)
+    assert m.read(launch.pointer) == expected
+    launch.execute("cancel")
+    assert m.read(launch.pointer) == expected
+
+
+@pytest.mark.parametrize("all_fail", [True, False])
+def test_candidate_and_current_fail_before_serving(feed, monkeypatch, all_fail):
+    launch = m.Launcher()
+    launch.root.mkdir(mode=0o700)
+    state = _queued_upgrade()
+    m.write(launch.pointer, state)
+    monkeypatch.setattr(launch, "location", lambda _: launch.root)
+    monkeypatch.setattr(launch, "prepare", lambda release: release)
+    attempts = []
+
+    def start(selection, entry, port, *, switch, recovering=False):
+        assert selection["pending"] is None
+        attempts.append((entry["build"], switch, recovering))
+        if entry["build"] != "1" or all_fail:
+            raise m.BootFailure()
+        return 0
+
+    monkeypatch.setattr(launch, "start", start)
+    if all_fail:
+        with pytest.raises(m.BootFailure):
+            launch.execute("run")
+    else:
+        assert launch.execute("run") == 0
+    assert attempts == [("3", True, False), ("2", False, False), ("1", True, True)]
+    assert m.read(launch.pointer)["pending"] is None
+
+
+@pytest.mark.parametrize("failure", ["pipe", "served"])
+def test_promotion_boundary(feed, monkeypatch, failure):
+    launch = m.Launcher()
+    launch.root.mkdir(mode=0o700)
+    state = _queued_upgrade()
+    m.write(launch.pointer, state)
+    approved = state["pending"]["release"]
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(launch.root.parent / "work"))
+    monkeypatch.setenv("LOCALAPPDATA", str(launch.root.parent / "local"))
+    monkeypatch.setattr(launch, "location", lambda _: launch.root)
+    monkeypatch.setattr(launch, "prepare", lambda release: release)
+    monkeypatch.setattr(m, "wait_for", lambda *args: None)
+    child = Mock()
+    child.poll.return_value = None
+    child.wait.return_value = 17
+    monkeypatch.setattr(m.subprocess, "Popen", Mock(return_value=child))
+
+    def signal(data):
+        if data == b"serve\n":
+            assert m.read(launch.pointer)["active"] == approved
+            if failure == "pipe":
+                raise BrokenPipeError()
+
+    child.stdin.write.side_effect = signal
+    if failure == "pipe":
+        with pytest.raises(m.BootFailure):
+            launch.start(dict(state, pending=None), approved, 8765, switch=True)
+        child.kill.assert_called_once()
+        assert m.read(launch.pointer) == dict(state, pending=None)
+    else:
+        assert launch.execute("run") == 17
+        m.subprocess.Popen.assert_called_once()
+        assert m.read(launch.pointer) == {
+            "active": approved,
+            "previous": state["active"],
+            "pending": None,
+        }
+
+
+@pytest.mark.parametrize("damage", ["orphan", "invalid", "incomplete"])
+def test_open_never_reinstalls_over_damage(feed, monkeypatch, damage):
+    launch = m.Launcher()
+    launch.root.mkdir(mode=0o700)
+    if damage == "orphan":
+        (launch.root / "orphan").mkdir()
+    else:
+        launch.pointer.write_bytes(b"{" if damage == "invalid" else b"{}")
+    before = set(launch.root.iterdir())
+    monkeypatch.setattr(launch, "prepare", Mock(side_effect=AssertionError))
+    with pytest.raises(rc.Refused, match="remnants|selection"):
+        launch.execute("open")
+    assert before <= set(launch.root.iterdir())
+    launch.prepare.assert_not_called()
+
+
+def test_existing_open_without_tools_or_feed(feed, monkeypatch):
+    launch = m.Launcher()
+    launch.root.mkdir(mode=0o700)
+    state = dict(_queued_upgrade(), pending=None)
+    m.write(launch.pointer, state)
+    launch.feed.config["ROOT"] = ""
+    monkeypatch.setattr(m, "installation_tools", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(launch, "start", Mock(return_value=0))
+    assert launch.execute("open") == 0
+    launch.start.assert_called_once_with(state, state["active"], 8765, switch=False)
+    assert m.read(launch.pointer) == state
+
+
+@pytest.mark.parametrize("version", [None, b"v18.19.0", b"invalid", b"v22.23.3"])
+def test_installation_tools(monkeypatch, version):
+    monkeypatch.setattr(m.shutil, "which", lambda name: name if version else None)
+    monkeypatch.setattr(
+        m.subprocess, "run", Mock(return_value=SimpleNamespace(stdout=version))
+    )
+    if version == b"v22.23.3":
+        m.installation_tools()
+    else:
+        with pytest.raises(rc.Refused, match="tools"):
+            m.installation_tools()
+
+
+def test_open_failure_preserves_clean_retry(feed, monkeypatch):
+    launch = m.Launcher()
+    monkeypatch.setattr(m, "installation_tools", lambda: None)
+    candidate = launch.root / ("a" * 32)
+
+    def prepare(approval):
+        candidate.mkdir()
+        return dict(approval, instance=candidate.name)
+
+    monkeypatch.setattr(launch, "prepare", prepare)
+    monkeypatch.setattr(launch, "start", Mock(side_effect=m.BootFailure))
+    for _ in range(2):
+        with pytest.raises(m.BootFailure):
+            launch.execute("open")
+        assert not launch.pointer.exists() and not candidate.exists()
+
+
+def test_managed_support_messages_are_fixed():
+    for error in (
+        rc.Refused("private-path"),
+        OSError("private-path"),
+        m.BootFailure("private-path"),
+        subprocess.CalledProcessError(5, "private-path"),
+    ):
+        assert "private-path" not in m.guidance(error)
+
+
+def test_first_open_requires_verified_feed(feed, monkeypatch):
+    launch = m.Launcher()
+    monkeypatch.setattr(m, "installation_tools", lambda: None)
+    monkeypatch.setattr(launch, "prepare", Mock(side_effect=AssertionError))
+    feed.manifest.write_bytes(b"invalid")
+    with pytest.raises(rc.Refused):
+        launch.execute("open")
+    assert not launch.pointer.exists()
+    launch.prepare.assert_not_called()
+
+
+def test_browser_failure_after_promotion_keeps_healthy_service(
+    feed, monkeypatch, capsys
+):
+    from csconsole_myagent import local_app
+
+    launch = m.Launcher(browser=True)
+    monkeypatch.setenv("CS_CONSOLE_MCP_HOME", str(launch.root.parent / "work"))
+    monkeypatch.setenv("LOCALAPPDATA", str(launch.root.parent / "local"))
+    monkeypatch.setattr(m, "installation_tools", lambda: None)
+    candidate = _queued_upgrade()["active"]
+    monkeypatch.setattr(launch, "prepare", lambda _: candidate)
+    monkeypatch.setattr(launch, "location", lambda _: launch.root)
+    child = Mock()
+    child.poll.return_value = None
+    child.wait.return_value = 0
+    monkeypatch.setattr(m.subprocess, "Popen", Mock(return_value=child))
+    events = []
+    monkeypatch.setattr(m, "wait_for", lambda _, path: events.append(path.name))
+    child.stdin.write.side_effect = events.append
+
+    def browser(url):
+        events.append((url, m.read(launch.pointer)["active"]))
+        raise OSError("private browser preference")
+
+    monkeypatch.setattr(local_app, "_open_browser", browser)
+    assert launch.execute("open", port=9876) == 0
+    assert events == [
+        "ready",
+        b"start\n",
+        "started",
+        b"serve\n",
+        ("http://127.0.0.1:9876/", candidate),
+    ]
+    child.kill.assert_not_called()
+    child.wait.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert "Open the local address" in output and "private browser" not in output

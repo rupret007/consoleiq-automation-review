@@ -1,0 +1,213 @@
+"""Internal review contract. No connectors, assistant prompts or write operations.
+
+Only trusted server-side readers may supply authorized bindings and source snapshots.
+The cockpit exposes the built-in fictional example only.
+"""
+
+import re
+from dataclasses import dataclass
+from datetime import date
+from typing import Protocol
+
+from csconsole_myagent.formats import StoredAccount, StoredPlan, StoredPulse
+
+PROVIDERS = ("AdoptIQ", "TACTrack")
+
+
+@dataclass(frozen=True)
+class Binding:
+    account_id: str
+    account_name: str
+    plan_id: str
+
+
+@dataclass(frozen=True)
+class Observation:
+    account_id: str
+    sr: str
+    source_ref: str
+    observed: date
+    problem: str
+    status: str
+    impact: str = ""
+    resolution: str = ""
+
+
+@dataclass(frozen=True)
+class History:
+    account_id: str
+    as_of: date
+    complete: bool
+    rows: tuple[Observation, ...]
+
+
+class Reader(Protocol):
+    def __call__(self, account_id: str) -> History | None: ...
+
+
+def _valid(snapshot, key, today):
+    references = set()
+    if (
+        not isinstance(snapshot, History)
+        or snapshot.account_id != key
+        or snapshot.complete is not True
+    ):
+        return False
+    if (
+        type(snapshot.as_of) is not date
+        or snapshot.as_of > today
+        or not isinstance(snapshot.rows, tuple)
+    ):
+        return False
+    for row in snapshot.rows:
+        if not isinstance(row, Observation) or row.account_id != key:
+            return False
+        if (
+            type(row.observed) is not date
+            or row.observed > snapshot.as_of
+            or not isinstance(row.sr, str)
+            or not re.fullmatch(r"[0-9]{9}", row.sr)
+            or not isinstance(row.source_ref, str)
+            or not row.source_ref.strip()
+            or row.source_ref in references
+            or not all(
+                isinstance(value, str)
+                for value in (row.problem, row.status, row.impact, row.resolution)
+            )
+        ):
+            return False
+        references.add(row.source_ref)
+    return True
+
+
+def review(
+    stored: StoredAccount,
+    *,
+    selected_id: str,
+    authorized: tuple[Binding, ...],
+    warehouse_as_of: date,
+    today: date,
+    readers: dict[str, Reader],
+) -> dict:
+    """Protect history with a trusted account mapping plus an independent stored plan reference."""
+    matches = [
+        b
+        for b in authorized
+        if b.account_id == selected_id or b.account_name == stored.account_name
+    ]
+    attached = [*stored.plans, *stored.barriers]
+    if stored.pulse:
+        attached.append(stored.pulse)
+    if (
+        len(matches) != 1
+        or not isinstance(selected_id, str)
+        or not selected_id.strip()
+        or matches[0].account_id != selected_id
+        or matches[0].account_name != stored.account_name
+        or not stored.account_name.strip()
+        or not matches[0].plan_id.strip()
+        or sum(p.record_id == matches[0].plan_id for p in stored.plans) != 1
+        or any(b != matches[0] and b.plan_id == matches[0].plan_id for b in authorized)
+        or any(row.account_name != stored.account_name for row in attached)
+        or stored.plans_truncated is not False
+        or stored.barriers_truncated is not False
+        or type(warehouse_as_of) is not date
+        or warehouse_as_of > today
+    ):
+        raise ValueError(
+            "Verify account mapping and complete warehouse results before reviewing history."
+        )
+
+    sources = {}
+    cases = {}
+    for provider in PROVIDERS:
+        reader = readers.get(provider)
+        try:
+            snapshot = reader(selected_id) if reader else None
+        except (OSError, ValueError, TimeoutError):
+            snapshot = None
+        if not _valid(snapshot, selected_id, today):
+            sources[provider] = "Unavailable or incomplete"
+            continue
+        sources[provider] = snapshot.as_of.isoformat()
+        for row in snapshot.rows:
+            cases.setdefault(row.sr, []).append(
+                {
+                    "source": provider,
+                    "reference": row.source_ref,
+                    "date": row.observed.isoformat(),
+                    "problem": row.problem,
+                    "status": row.status,
+                    "impact": row.impact,
+                    "resolution": row.resolution,
+                }
+            )
+    return {
+        "account": stored.account_name,
+        "warehouse_as_of": warehouse_as_of.isoformat(),
+        "plans": [p.plan_name for p in stored.plans],
+        "barriers": [b.title for b in stored.barriers],
+        "pulse": stored.pulse.pulse if stored.pulse else None,
+        "sources": sources,
+        "cases": [
+            {
+                "sr": sr,
+                "observations": rows,
+                "review_differences": any(
+                    len({r[k] for r in rows}) > 1
+                    for k in ("problem", "status", "impact", "resolution")
+                ),
+            }
+            for sr, rows in sorted(cases.items())
+        ],
+    }
+
+
+def fictional_review(name="Example Company"):
+    key = "fictional-account"
+    stored = StoredAccount(
+        name,
+        plans=[
+            StoredPlan(name, "Verify access after onboarding", record_id="demo-plan")
+        ],
+        pulse=StoredPulse(name, "Yellow"),
+    )
+    day = date(2026, 12, 14)
+    prior = date(2026, 10, 2)
+    topic = "New team members could not sign in"
+    return review(
+        stored,
+        selected_id=key,
+        authorized=(Binding(key, name, "demo-plan"),),
+        warehouse_as_of=day,
+        today=day,
+        readers={
+            "AdoptIQ": lambda k: History(
+                k,
+                prior,
+                True,
+                (
+                    Observation(
+                        k, "700000101", "A1", prior, topic, "Open", "Training delayed"
+                    ),
+                ),
+            ),
+            "TACTrack": lambda k: History(
+                k,
+                day,
+                True,
+                (
+                    Observation(
+                        k,
+                        "700000101",
+                        "T1",
+                        date(2026, 10, 4),
+                        topic,
+                        "Closed",
+                        "Training delayed",
+                        "Access restored after role correction",
+                    ),
+                ),
+            ),
+        },
+    )

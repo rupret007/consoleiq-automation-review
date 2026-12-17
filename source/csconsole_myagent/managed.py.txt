@@ -1,0 +1,841 @@
+"""Stable, opt-in launcher. Never replace the launcher or an existing version."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+
+from . import audit, run_views
+from . import release_check as rc
+from .release_check import require
+
+
+@contextlib.contextmanager
+def exclusive(path):
+    """Lifetime belongs to this handle, never a PID or a stale marker."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    rc._plain(path.parent, True)
+    if path.exists() or path.is_symlink():
+        rc._plain(path)
+    with path.open("a+b") as f:
+        f.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def write(path, data):
+    """One durable selection. A crash leaves either the old or new JSON."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(rc.canonical(data))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        if os.name == "posix":
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def read(path):
+    rc._plain(path)
+    require(path.stat().st_size <= 16384)
+    return json.loads(path.read_bytes(), object_pairs_hook=rc._unique)
+
+
+@contextlib.contextmanager
+def quiet():
+    """Guard the browser profile and each existing run through the decision."""
+    with contextlib.ExitStack() as locks:
+        locks.enter_context(
+            exclusive(Path.home() / ".csconsole-myagent" / ".browser.lock")
+        )
+        root = run_views.runs_root()
+        require(not root.is_symlink())
+        if root.exists():
+            for folder in sorted(root.iterdir()):
+                require(not folder.is_symlink())
+                if not folder.is_dir():
+                    continue
+                run = run_views.resolve_run(folder.name, root)
+                for name in (".controller.guard", "ledger.lock"):
+                    if (run / name).exists():
+                        locks.enter_context(exclusive(run / name))
+                require(
+                    not os.path.lexists(run / ".controller.lock")
+                    and not run_views.pause_token(run),
+                    "work",
+                )
+                require(
+                    not list(run.glob("review-*.json"))
+                    or (run / "ledger.jsonl").is_file(),
+                    "work",
+                )
+                if any(
+                    (run / name).exists() for name in ("ledger.jsonl", "ledger.head")
+                ):
+                    chain, _ = audit.verified_snapshot(run)
+                    require(
+                        chain["ok"]
+                        and not chain["blocking"]
+                        and set(chain["states"].values())
+                        <= {"logged", "checked", "failed"},
+                        "work",
+                    )
+        yield
+
+
+def _python(folder):
+    return (
+        folder / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    )
+
+
+def unpack(archive, folder):
+    """Extract into a never-used private tree. Do not execute installer scripts."""
+    with zipfile.ZipFile(archive) as z:
+        members = z.infolist()
+        size = sum(m.file_size for m in members)
+        require(
+            size <= rc.MAX_ZIP
+            and shutil.disk_usage(folder).free > size + 512 * 1024**2,
+            "space",
+        )
+        for m in members:
+            parts = m.filename.split("/")[1:]
+            require(
+                parts
+                and not any(
+                    p in {"", ".", ".."}
+                    or p.rstrip(" .") != p
+                    or ":" in p
+                    or "\\" in p
+                    or p.casefold()
+                    in {
+                        ".venv",
+                        ".git",
+                        "node_modules",
+                        ".npmrc",
+                        "uv.toml",
+                        ".env",
+                        "__pycache__",
+                    }
+                    or p.split(".")[0].upper()
+                    in {
+                        "CON",
+                        "PRN",
+                        "AUX",
+                        "NUL",
+                        *(f"{n}{i}" for n in ("COM", "LPT") for i in range(10)),
+                    }
+                    for p in parts
+                )
+                and m.orig_filename == m.filename
+                and stat.S_IFMT(m.external_attr >> 16) in (0, stat.S_IFREG),
+                "archive",
+            )
+            target = folder.joinpath(*parts)
+            require(target.resolve().is_relative_to(folder), "archive")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as dest, z.open(m) as source:
+                shutil.copyfileobj(source, dest)
+            require(target.stat().st_size == m.file_size)
+
+
+def _environment():
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(
+            (
+                "PYTHON",
+                "UV_",
+                "NPM_CONFIG_",
+                "VIRTUAL_ENV",
+                "CONSOLEIQ_RELEASE_BUILD",
+                "CONSOLEIQ_RELEASE_IDENTITY",
+            )
+        )
+    }
+
+
+def dependencies(folder):
+    env = _environment()
+    for name in ("UV_CACHE_DIR", "NPM_CONFIG_CACHE"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    uv = shutil.which("uv")
+    npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+    require(uv and npm, "dependencies")
+    for cmd in (
+        [
+            uv,
+            "sync",
+            "--no-config",
+            "--python",
+            sys.executable,
+            "--offline",
+            "--frozen",
+            "--no-dev",
+            "--no-install-project",
+            "--no-build",
+            "--no-python-downloads",
+            "--extra",
+            "updates",
+            "--extra",
+            "exports",
+            "--extra",
+            "live-sf",
+        ],
+        [npm, "ci", "--offline", "--ignore-scripts", "--no-audit", "--no-fund"],
+    ):
+        subprocess.run(
+            cmd,
+            env=env,
+            cwd=folder,
+            timeout=180,
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def _command(folder, code):
+    return [
+        str(_python(folder)),
+        "-I",
+        "-B",
+        "-c",
+        "import sys;sys.path.insert(0,sys.argv[1]);" + code,
+        str(folder),
+    ]
+
+
+def probe(folder, version):
+    with tempfile.TemporaryDirectory() as tmp:
+        env = _environment()
+        env.update(HOME=tmp, USERPROFILE=tmp, LOCALAPPDATA=tmp, CS_CONSOLE_MCP_HOME=tmp)
+        code = """import cryptography,docx,openpyxl,pptx
+from csconsole_myagent import __version__,local_app,managed
+from scripts import browser_profile
+if sys.platform != "win32":
+    from scripts import guided_browser
+import json,pathlib
+pin=json.loads(pathlib.Path('node_modules/@playwright/mcp/package.json').read_text())['version']
+if __version__!=sys.argv[2] or pin!='0.0.87' or not pathlib.Path('node_modules/@playwright/mcp/cli.js').is_file():sys.exit(2)
+"""
+        subprocess.run(
+            [*_command(folder, code), version],
+            cwd=folder,
+            env=env,
+            check=True,
+            timeout=45,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def inventory(folder, *, full=False):
+    """Seal application files independently of mutable runtime caches."""
+    files = {}
+
+    def fail(error):
+        raise error
+
+    rc._plain(folder, True)
+    for directory, dirs, names in os.walk(folder, onerror=fail):
+        here = Path(directory)
+        if here == folder and not full:
+            dirs[:] = [d for d in dirs if d not in {".venv", "node_modules"}]
+        for part in dirs:
+            rc._plain(here / part, True)
+        for name in names:
+            path = here / name
+            rc._plain(path)
+            files[path.relative_to(folder).as_posix()] = rc.digest(path.read_bytes())
+    return rc.digest(rc.canonical(files))
+
+
+def _selection(r):
+    return {k: r[k] for k in ("identity", "build", "version", "sha256", "channel")}
+
+
+class RestartGate:
+    """Only the managed child may issue a short-lived shutdown approval."""
+
+    def __init__(self):
+        import threading
+
+        self.lock = threading.Lock()
+        self.challenge = secrets.token_hex(24)
+        self.active = 0
+        self.accepting = False
+        self.approved = None
+        self.offer = None
+
+    @contextlib.contextmanager
+    def request(self):
+        with self.lock:
+            allowed = self.accepting
+            if allowed:
+                self.active += 1
+        try:
+            yield allowed
+        finally:
+            if allowed:
+                with self.lock:
+                    self.active -= 1
+
+    def present(self, result):
+        with self.lock:
+            self.offer = None
+            if result.get("status") == "available":
+                token = secrets.token_hex(32)
+                self.offer = (token, time.monotonic() + 300, _selection(result))
+                return dict(result, restart_token=token)
+            return result
+
+    def approve(self, server, body):
+        from .scheduler import _SCHED_LOCK
+
+        with self.lock:
+            offer, self.offer = self.offer, None
+            if not offer or not self.accepting or self.active != 1:
+                return False
+            token, expiry, release = offer
+            if (
+                body != {"token": token, "saved": True}
+                or body.get("saved") is not True
+                or time.monotonic() >= expiry
+            ):
+                return False
+            if (
+                server._reviews
+                or server._browser_host
+                and server._browser_host.active is not None
+            ):
+                return False
+            if any(
+                lock.locked()
+                for lock in (
+                    server._browser_lock,
+                    server._history_lock,
+                    server.live_sf_lock,
+                    server._review_lock,
+                    _SCHED_LOCK,
+                )
+            ):
+                return False
+            try:
+                with quiet():
+                    result = server.release_check.check()
+                    if (
+                        result["status"] != "available"
+                        or _selection(result) != release
+                        or time.monotonic() >= expiry
+                    ):
+                        return False
+                    if not _SCHED_LOCK.acquire(False):
+                        return False
+                    try:
+                        server._brief_scheduler._stop.set()
+                        self.accepting = False
+                        self.approved = release
+                    finally:
+                        _SCHED_LOCK.release()
+            except Exception:  # noqa: BLE001 - unknown work blocks restart
+                return False
+            return True
+
+
+def runtime_seal(folder):
+    return {
+        name: inventory(folder / name, full=True) for name in (".venv", "node_modules")
+    }
+
+
+def install_runtime(kit, folder):
+    for name in ("uv.lock", "package-lock.json"):
+        require(rc.digest((folder / name).read_bytes()) == kit["locks"][name], "kit")
+    require(shutil.disk_usage(folder).free > kit["bytes"] + 128 * 1024**2, "space")
+    for name in (".venv", "node_modules"):
+        shutil.copytree(kit["runtime"] / name, folder / name, symlinks=True)
+    require(runtime_seal(folder) == kit["seal"], "kit")
+
+
+HELP = {
+    "kit": "The offline kit does not match this release. Keep your installed version and request a matching trusted kit.",
+    "remnants": "Installation files remain without a usable selection. Preserve them and ask the installation owner to inspect recovery.",
+    "selection": "The saved installation selection is damaged. Preserve the versions and request administrator recovery.",
+    "tools": "Ask the installation owner for uv, npm and Node 20 or newer on the launcher path.",
+    "cache": "Ask the installation owner to refresh the approved offline Python and npm caches and check the runtime.",
+    "configuration": "Ask the installation owner to check the local release folder, channel and independent verification key.",
+    "dependency": "The supervisor needs the updates extra. Ask the installation owner to restore its environment.",
+    "space": "Free local disk space outside the managed installation, then try again.",
+    "work": "Finish or reconcile pending customer work and close other ConsoleIQ sessions first.",
+    "busy": "Close the other ConsoleIQ session before trying again.",
+    "release": "Check the approved release folder and signed package with the installation owner. Do not bypass verification.",
+    "boot": "Startup could not be verified. Check the local port and runtime. Preserve all versions and ask the installation owner for help.",
+}
+
+
+def guidance(exc):
+    if isinstance(exc, rc.Refused) and exc.args:
+        return HELP.get(exc.args[0], HELP["release"])
+    if isinstance(exc, BootFailure):
+        return HELP["boot"]
+    if isinstance(exc, subprocess.SubprocessError):
+        return HELP["cache"]
+    return "Check other sessions, folder access and available disk space with the installation owner."
+
+
+def installation_tools():
+    node = shutil.which("node")
+    require(
+        node
+        and shutil.which("uv")
+        and shutil.which("npm.cmd" if os.name == "nt" else "npm"),
+        "tools",
+    )
+    try:
+        result = subprocess.run(
+            [node, "--version"],
+            check=True,
+            timeout=10,
+            stdout=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        require(int(result.stdout.removeprefix(b"v").split(b".")[0]) >= 20, "tools")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise rc.Refused("tools") from exc
+
+
+class Launcher:
+    def __init__(self, *, browser=False, kit=None):
+        self.kit = kit
+        self.browser = browser
+        self.root = Path.home() / ".consoleiq-managed"
+        self.pointer = self.root / "selection.json"
+        self.feed = rc.ReleaseCheck()
+
+    def location(self, entry):
+        require(rc._hex(entry["identity"]) and rc._hex(entry["instance"], 32))
+        folder = self.root / entry["instance"]
+        rc._plain(folder, True)
+        require(inventory(folder) == entry["seal"], "changed")
+        if "runtime" in entry:
+            require(runtime_seal(folder) == entry["runtime"], "kit")
+        return folder
+
+    def prepare(self, approval):
+        """Only locally copied and re-authenticated bytes enter a new environment."""
+        result = self.feed._check()
+        require(_selection(result) == approval, "changed")
+        config = self.feed.config
+        s = self.feed.scope
+        relative = Path("ConsoleIQ") / s["channel"] / f"{s['system']}-{s['arch']}"
+        archive = f"ConsoleIQ-{result['build']}.zip"
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            local = Path(tmp) / relative
+            local.mkdir(parents=True)
+            for name, limit in (("latest.json", 32768), (archive, rc.MAX_ZIP)):
+                with (
+                    rc._file(Path(config["ROOT"]) / relative / name, limit) as src,
+                    (local / name).open("xb") as dest,
+                ):
+                    length = os.fstat(src.fileno()).st_size
+                    require(shutil.disk_usage(local).free > length, "space")
+                    while length:
+                        block = src.read(min(length, 1 << 20))
+                        require(block, "changed")
+                        dest.write(block)
+                        length -= len(block)
+            verifier = rc.ReleaseCheck()
+            verifier.config = {**config, "ROOT": tmp}
+            require(_selection(verifier._check()) == approval, "changed")
+            folder = self.root / secrets.token_hex(16)
+            folder.mkdir(mode=0o700)
+            try:
+                unpack(local / archive, folder)
+                seal = inventory(folder)
+                if self.kit:
+                    install_runtime(self.kit, folder)
+                else:
+                    dependencies(folder)
+                probe(folder, result["version"])
+                require(seal == inventory(folder), "changed")
+            except BaseException:
+                shutil.rmtree(folder, ignore_errors=True)
+                raise
+        entry = dict(approval, instance=folder.name, seal=seal)
+        if self.kit:
+            entry["runtime"] = self.kit["seal"]
+        return entry
+
+    def first_open(self, port):
+        # Never infer a clean install from a missing pointer alone.
+        require(
+            all(
+                p.name in {"launcher.lock", "server.lock"} for p in self.root.iterdir()
+            ),
+            "remnants",
+        )
+        require(
+            self.feed.config["ROOT"]
+            and not self.feed.config["BUILD"]
+            and not self.feed.config["IDENTITY"],
+            "configuration",
+        )
+        if not self.kit:
+            installation_tools()
+        with quiet():
+            pass
+        result = self.feed.check()
+        require(result["status"] in {"compare", "available"}, result["status"])
+        print(
+            f"Preparing verified build {result['build']} offline. Keep this window open.",
+            flush=True,
+        )
+        candidate = self.prepare(_selection(result))
+        try:
+            return self.start(
+                {"active": None, "previous": None, "pending": None},
+                candidate,
+                port,
+                switch=True,
+            )
+        except BootFailure:
+            # Only this invocation's unselected, privately prepared directory.
+            if rc._hex(candidate["instance"], 32) and not os.path.lexists(self.pointer):
+                shutil.rmtree(self.root / candidate["instance"], ignore_errors=True)
+            raise
+
+    def create(self):
+        require(not os.path.lexists(self.pointer))
+        approved = _selection(self.feed._check())
+        entry = self.prepare(approved)
+        with quiet():
+            write(self.pointer, {"active": entry, "previous": None, "pending": None})
+
+    def launch(self, port, rollback=False):
+        state = read(self.pointer)
+        old = state["active"]
+        pending = state["pending"]
+        if pending:
+            # Claim once before doing anything fallible. A crash cannot replay installation.
+            state["pending"] = None
+            write(self.pointer, state)
+        target = None
+        try:
+            if rollback:
+                require(state["previous"], "no previous version")
+                target = state["previous"]
+            elif pending:
+                self.location(old)
+                require(
+                    pending["from"] == old["identity"]
+                    and int(pending["release"]["build"]) > int(old["build"])
+                    and pending["release"]["channel"] == old["channel"]
+                    and rc._version(pending["release"]["version"])
+                    >= rc._version(old["version"])
+                )
+                with quiet():
+                    pass
+                target = self.prepare(pending["release"])
+        except Exception as exc:
+            if rollback or not pending:
+                raise
+            print(
+                "Upgrade deferred. Review again before retrying. " + guidance(exc),
+                flush=True,
+            )
+        if target:
+            try:
+                return self.start(state, target, port, switch=True)
+            except BootFailure:
+                print(
+                    "New version did not start. Restoring the previous version.",
+                    flush=True,
+                )
+        try:
+            return self.start(state, old, port, switch=False)
+        except BootFailure:
+            if not state["previous"] or rollback:
+                raise
+            # A later launch can also fail, e.g. after loss of a dependency.
+            # Try the verified predecessor once and do not alternate broken builds.
+            print(
+                "Current build failed startup. Checking the previous installation.",
+                flush=True,
+            )
+            return self.start(
+                state, state["previous"], port, switch=True, recovering=True
+            )
+
+    def start(self, state, target, port, *, switch, recovering=False):
+        """Boot behind a closed gate. The known good selection survives an interrupted trial."""
+        import socket
+
+        from .local_app import _startup_lock, server_state_path
+
+        original = state
+        promoting = False
+        child = None
+        with tempfile.TemporaryDirectory(dir=self.root) as td:
+            channel = Path(td)
+            try:
+                with _startup_lock(), quiet() if switch else contextlib.nullcontext():
+                    marker = server_state_path()
+                    if marker.is_file():
+                        with socket.socket() as sock:
+                            require(
+                                sock.connect_ex(
+                                    ("127.0.0.1", int(read(marker)["port"]))
+                                )
+                                != 0,
+                                "busy",
+                            )
+                    folder = self.location(target)
+                    env = _environment()
+                    env["PYTHONDONTWRITEBYTECODE"] = "1"
+                    env.update(
+                        CONSOLEIQ_RELEASE_BUILD=target["build"],
+                        CONSOLEIQ_RELEASE_IDENTITY=target["identity"],
+                    )
+                    cmd = _command(
+                        folder, "from csconsole_myagent.managed import serve;serve()"
+                    )
+                    child = subprocess.Popen(
+                        [*cmd, str(port), td, target["version"]],
+                        env=env,
+                        cwd=folder,
+                        stdin=subprocess.PIPE,
+                    )
+                    wait_for(child, channel / "ready")
+                    # The child still cannot serve. Keep both working selections
+                    # intact until it has acknowledged startup and passed revalidation.
+                    child.stdin.write(b"start\n")
+                    child.stdin.flush()
+                    wait_for(child, channel / "started")
+                    require(self.location(target) == folder, "changed")
+                    require(child.poll() is None, "startup")
+                    if switch:
+                        state = {
+                            "active": target,
+                            "previous": None if recovering else state["active"],
+                            "pending": None,
+                        }
+                        promoting = True
+                        write(self.pointer, state)
+                    child.stdin.write(b"serve\n")
+                    child.stdin.close()
+            except BaseException as exc:
+                if child is not None and child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=10)
+                if promoting:
+                    if original["active"] is None:
+                        self.pointer.unlink(missing_ok=True)
+                    else:
+                        write(self.pointer, original)
+                if isinstance(exc, Exception):
+                    raise BootFailure("Managed boot unavailable") from exc
+                raise
+            print(
+                f"ConsoleIQ build {target['build']} ready at http://127.0.0.1:{port}/",
+                flush=True,
+            )
+            if self.browser:
+                from .local_app import _open_browser
+
+                try:
+                    _open_browser(f"http://127.0.0.1:{port}/")
+                except Exception:  # noqa: BLE001 - browser preferences cannot fail a running app
+                    print("Open the local address above in your browser.", flush=True)
+            code = child.wait()
+            if code == 0 and (channel / "approved").is_file():
+                release = read(channel / "approved")
+                write(
+                    self.pointer,
+                    dict(
+                        state, pending={"from": target["identity"], "release": release}
+                    ),
+                )
+                print("Approved for next managed launch.", flush=True)
+            return code
+
+    def execute(self, action, port=8765):
+        require(0 < port <= 65535)
+        self.root.mkdir(mode=0o700, exist_ok=True)
+        info = rc._plain(self.root, True)
+        require(
+            self.root.resolve() == self.root
+            and not Path(__file__).resolve().is_relative_to(self.root)
+        )
+        if os.name == "posix":
+            require(info.st_uid == os.getuid() and not info.st_mode & 0o077)
+        if self.feed.config["ROOT"]:
+            base = Path(self.feed.config["ROOT"]).resolve()
+            require(
+                not base.is_relative_to(self.root)
+                and not self.root.is_relative_to(base)
+            )
+        require(not run_views.runs_root().resolve().is_relative_to(self.root))
+        with exclusive(self.root / "launcher.lock"):
+            with exclusive(self.root / "server.lock"):
+                if action == "provision":
+                    self.create()
+                    return 0
+                initial = action == "open" and not os.path.lexists(self.pointer)
+                if not initial:
+                    try:
+                        state = read(self.pointer)
+                        require(
+                            isinstance(state["active"], dict)
+                            and "previous" in state
+                            and "pending" in state
+                        )
+                    except (
+                        OSError,
+                        ValueError,
+                        KeyError,
+                        TypeError,
+                        rc.Refused,
+                    ) as exc:
+                        raise rc.Refused("selection") from exc
+                # Compatibility with interrupted trials from earlier launchers.
+                if not initial and state.get("trial"):
+                    write(
+                        self.pointer,
+                        {
+                            "active": state["previous"],
+                            "previous": None,
+                            "pending": None,
+                        },
+                    )
+                if action == "cancel":
+                    state = read(self.pointer)
+                    write(self.pointer, dict(state, pending=None))
+                    return 0
+            # The managed child acquires server.lock. Keep launcher.lock throughout.
+            if initial:
+                return self.first_open(port)
+            return self.launch(port, action == "rollback")
+
+
+class BootFailure(Exception):
+    pass
+
+
+def wait_for(child, path):
+    until = time.monotonic() + 40
+    while not path.is_file():
+        require(child.poll() is None and time.monotonic() < until, "startup")
+        time.sleep(0.05)
+    require(child.poll() is None)
+
+
+def serve():
+    """Private child entry. No scheduler or user requests until promotion."""
+    import http.client
+    import threading
+
+    from . import local_app
+
+    port = int(sys.argv[2])
+    channel = Path(sys.argv[3])
+    require(rc.__version__ == sys.argv[4])
+    with exclusive(channel.parent / "server.lock"):
+        server = local_app.create_app_server(
+            port=port, fallback_ports=False, idle_seconds=0, managed=True
+        )
+        try:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+            try:
+                conn.request("GET", "/health")
+                response = conn.getresponse()
+                require(
+                    response.status == 200
+                    and json.loads(response.read())
+                    == {
+                        "ok": True,
+                        "version": rc.__version__,
+                        "app": "consoleiq",
+                        "challenge": server.restart.challenge,
+                    }
+                )
+            finally:
+                conn.close()
+            (channel / "ready").touch(exist_ok=False)
+            require(sys.stdin.buffer.readline() == b"start\n")
+            local_app._write_server_state(port)
+            require(thread.is_alive(), "startup")
+            (channel / "started").touch(exist_ok=False)
+            require(sys.stdin.buffer.readline() == b"serve\n")
+            server._brief_scheduler.start()
+            server.restart.accepting = True
+            thread.join()
+        finally:
+            server.server_close()
+            marker = local_app.server_state_path()
+            if marker.exists() and read(marker)["pid"] == os.getpid():
+                marker.unlink()
+        if server.restart.approved:
+            require(not server._brief_scheduler._thread.is_alive())
+            write(channel / "approved", server.restart.approved)
+
+
+def main(*, kit=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "action", choices=["open", "provision", "run", "cancel", "rollback"]
+    )
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--browser",
+        action="store_true",
+        help="Open the local cockpit after managed startup",
+    )
+    args = parser.parse_args()
+    try:
+        return Launcher(browser=args.browser, kit=kit).execute(args.action, args.port)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:  # noqa: BLE001 - suppress private paths and errors
+        print(
+            "Managed launch blocked. " + guidance(exc),
+            file=sys.stderr,
+        )
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

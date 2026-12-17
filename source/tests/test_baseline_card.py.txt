@@ -1,0 +1,170 @@
+"""Fictional two-assistant baseline compatibility and refusal corpus."""
+
+import json
+
+import pytest
+
+from scripts.cockpit_plan import BaselineStop, read_baseline
+
+ACCOUNT = "Fictional Library"
+AID = "fiction-only"
+
+
+def full():
+    row = {
+        "title": "Check access",
+        "description": "One: two | 三",
+        "product": "Voice",
+        "status": "Open",
+        "sr_numbers": ["700000101"],
+        "defect_ids": ["CSCxx12345"],
+    }
+    return {
+        "account": ACCOUNT,
+        "account_id": AID,
+        "complete": True,
+        "truncated": False,
+        "plans": [
+            dict(
+                row,
+                record_id="plan-1",
+                target_date="2026-12-21",
+                items=[
+                    {"account": ACCOUNT, "account_id": AID, "notes": "Line 1\nLine 2"}
+                ],
+            )
+        ],
+        "barriers": [dict(row, record_id="barrier-1", reason="Login")],
+        "pulses": [
+            {
+                "product": "Voice",
+                "color": "Yellow",
+                "period": "Q2",
+                "category": "Adoption",
+                "comment": "Review: café",
+                "submitted_by": "Pat Example",
+                "submission_date": "2026-12-10",
+            }
+        ],
+        "products": ["Voice"],
+        "owned_products": ["Voice"],
+        "root_causes": ["Login"],
+        "templates": ["General"],
+    }
+
+
+def card(data, bold=False):
+    def render(key, value):
+        title = key.replace("_", " ").title()
+        label = f"- **{title}:**" if bold else f"{title}:"
+        return (
+            label
+            + " "
+            + (
+                value
+                if isinstance(value, str)
+                else json.dumps(value, ensure_ascii=False)
+            )
+        )
+
+    return "\n".join(
+        [
+            "**Account Baseline**" if bold else "Account Baseline",
+            *(render(k, v) for k, v in data.items()),
+        ]
+    )
+
+
+@pytest.mark.parametrize("bold", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_card_and_json_have_identical_values(bold, empty):
+    data = full()
+    if empty:
+        data.update(plans=[], barriers=[], pulses=[])
+    raw = card(dict(reversed(list(data.items()))), bold).replace("\n", "\r\n")
+    assert (
+        read_baseline(raw, ACCOUNT, AID)
+        == read_baseline(json.dumps(data), ACCOUNT, AID)
+        == data
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda d: d.pop("barriers"),
+        lambda d: d.update(complete=1),
+        lambda d: d.update(truncated=True),
+        lambda d: d.update(next_page="more"),
+        lambda d: d.update(account_id="other"),
+        lambda d: d.update(plans="None"),
+        lambda d: d.update(templates=[]),
+        lambda d: d.update(root_causes=[{}]),
+        lambda d: d["plans"][0].update(has_more=True),
+        lambda d: d["plans"][0].update(items_complete=False),
+        lambda d: d["plans"][0]["items"][0].update(account_id="foreign"),
+        lambda d: d["plans"][0].update(account_name="other"),
+        lambda d: d["plans"][0].pop("product"),
+        lambda d: d["plans"][0].update(target_date="2026-02-30"),
+        lambda d: d["plans"].append(d["plans"][0]),
+        lambda d: d["barriers"].append(d["barriers"][0]),
+        lambda d: d["barriers"][0].update(record_id="plan-1"),
+        lambda d: d["barriers"][0].pop("defect_ids"),
+        lambda d: d["pulses"][0].pop("submitted_by"),
+        lambda d: d["pulses"][0].update(submission_date="unknown"),
+    ],
+)
+def test_same_refusals(change):
+    data = full()
+    change(data)
+    for reply in (card(data), json.dumps(data)):
+        with pytest.raises(BaselineStop) as exc:
+            read_baseline(reply, ACCOUNT, AID)
+        assert ACCOUNT not in str(exc.value) and AID not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "Account Baseline v2",
+        "Account Baseline\nAccount ID: other",
+        "Account Baseline\nCOMPLETE: true",
+        "Account Baseline\n**Plans:** []",
+        "Account Baseline\nMore pages available",
+        "Account Baseline\n| Title | Status |",
+        "Account Baseline\nPage 1 of 2",
+        "Here is your Account Baseline",
+        "Account Baseline\nAccount\u200b: invalid",
+        "Account Baseline\rExtra",
+        "Account Baseline\n\ufeff",
+    ],
+)
+def test_ambiguous_heading_or_label(bad):
+    with pytest.raises(BaselineStop):
+        read_baseline(card(full()).replace("Account Baseline", bad), ACCOUNT, AID)
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ('"status":', '"status":"Closed","status":'),
+        ('["General"]', '["General"] []'),
+        ('["General"]', '["General"],"complete":true'),
+        ('["Voice"]', "[NaN]"),
+        ('["Login"]', '["Login",]'),
+        ("Complete: true", "Complete: TRUE"),
+        ('"title":', '"hidden":1e999,"title":'),
+        ("Account Id:", "Account Іd:"),
+    ],
+)
+def test_bad_value(old, new):
+    raw = card(full())
+    assert old in raw
+    with pytest.raises(BaselineStop):
+        read_baseline(raw.replace(old, new, 1), ACCOUNT, AID)
+
+
+def test_hidden_links_cannot_be_lost_in_dom_text():
+    for text in (card(full()), json.dumps(full())):
+        with pytest.raises(BaselineStop):
+            read_baseline(text, ACCOUNT, AID, links=["https://example.invalid/page/2"])
